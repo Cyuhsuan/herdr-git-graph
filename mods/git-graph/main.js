@@ -17,6 +17,8 @@ const PAGE = 300, ROW = 30, LANE = 14, PAD = 10;
 const LINE = 1.5, DOT = 10; // the graph's line thickness and commit dot size
 const WORKTREE = "WORKTREE";
 const INFO_W = 420, SLOT = 26; // the commit details column, and one icon button's square
+const GRIP = 5, HEADER = 42, SPLIT = 0.48; // a draggable boundary's thickness, the header's height, the details' share of the rest
+const INFO_MIN = 240, DIFF_MIN = 240; // how narrow dragging may make the details column, and the diff beside it
 const ICONS = "mods/git-graph";
 const MARK = "#ffb86c"; // light orange: the selected row's bar and tint, the same in every theme
 // Another mod asks a space's graph to show a commit: setShared(GOTO, { space, sha, at: Date.now() }).
@@ -491,6 +493,20 @@ export default class GitGraph extends View {
       .hover((s) => s.bg(t.hover)).on_mouse_down("left", (_e, cx) => cx.stop_propagation()).on_click(action).child(label);
   }
 
+  // A boundary to drag: "row" is the one between the list and the details, "col" the one between
+  // the commit details and the diff. `now` is the size it sets, as drawn. The view's root follows the drag.
+  grip(axis, now, t) {
+    const row = axis === "row", active = this.drag?.axis === axis;
+    return div().id(`gg-grip-${axis}`).flex_none()
+      .when(row, (e) => e.w_full().h(GRIP).border_t(1).cursor_row_resize())
+      .when(!row, (e) => e.h_full().w(GRIP).border_l(1).cursor_col_resize())
+      .border_color(active ? t.accent : t.border).when(active, (e) => e.bg(t.hover)).hover((s) => s.bg(t.hover))
+      .on_mouse_down("left", (e, cx) => {
+        this.drag = { axis, at: row ? e.position.y : e.position.x, from: now };
+        cx.stop_propagation(); cx.notify();
+      });
+  }
+
   // A square button showing only an icon; its name shows as a tooltip on hover.
   iconButton(id, icon, tip, t, action) {
     return div().id(id).size(SLOT).flex().flex_none().items_center().justify_center().rounded(6).border_1().border_color(t.border).cursor_pointer()
@@ -498,12 +514,12 @@ export default class GitGraph extends View {
       .child(svg(`${ICONS}/${icon}.svg`).size(14).flex_none().text_color(t.muted));
   }
 
-  details(t, height) {
+  details(t, height, infoW) {
     const d = this.detail, working = this.sel === WORKTREE, size = settings().font_size ?? 13, mono = settings().font_family ?? "JetBrains Mono";
     const line = Math.ceil(size * 1.8), char = size * 0.64, gutter = Math.ceil((this.gutter ?? 4) * char) + 2;
     const commit = this.rows[this.index.get(this.sel)];
-    const info = v_flex().id("gg-info").w(INFO_W).flex_none().h_full().overflow_y_scroll().border_r(1).border_color(t.border);
-    if (!d) return h_flex().h(height).flex_none().border_t(1).border_color(t.border).child(div().p(12).text_color(t.dim).child("Loading…"));
+    const info = v_flex().id("gg-info").w(infoW).flex_none().h_full().overflow_y_scroll();
+    if (!d) return h_flex().h(height).flex_none().child(div().p(12).text_color(t.dim).child("Loading…"));
     let meta = v_flex().p(12).gap(4).border_b(1).border_color(t.border);
     if (!working) {
       meta = meta.child(h_flex().gap(8).items_center()
@@ -568,8 +584,9 @@ export default class GitGraph extends View {
         .child(div().w(gutter).flex_none().text_right().text_color(t.dim).child(number === undefined ? "" : String(number)))
         .child(div().flex_1().min_w(0).truncate().child(text));
     const rows = this.diff;
-    return h_flex().h(height).flex_none().border_t(1).border_color(t.border)
+    return h_flex().h(height).flex_none()
       .child(info.child(meta).when(Boolean(actions), (e) => e.child(actions)).child(files))
+      .child(this.grip("col", infoW, t))
       .child(v_flex().flex_1().min_w(0).h_full()
         .child(h_flex().h(28).flex_none().px(12).gap(8).items_center().border_b(1).border_color(t.border).text_size(11).text_color(t.muted)
           .child(div().flex_1().min_w(0).truncate().child(this.file ?? "Select a file to view its changes"))
@@ -591,13 +608,27 @@ export default class GitGraph extends View {
       if (key !== this.whereKey) { this.whereKey = key; this.where = where; this.load(cx); }
     }
     const width = (this.size?.width ?? 900) / zoom, height = (this.size?.height ?? 600) / zoom, narrow = width < 620;
-    const detailHeight = this.sel ? Math.max(180, Math.round((height - 42) * 0.48)) : 0;
-    const listHeight = Math.max(60, height - 42 - detailHeight);
+    // The two boundaries start where they always were and stay where they are dragged to: the
+    // details keep their share of the height, the commit details column its width.
+    const body = height - HEADER;
+    const detailHeight = this.sel ? Math.max(180, Math.min(Math.round(body * (this.split ?? SPLIT)), body - 3 * ROW)) : 0;
+    const listHeight = Math.max(60, body - detailHeight);
+    const infoW = this.infoW === undefined ? INFO_W : Math.max(INFO_MIN, Math.min(this.infoW, width - GRIP - DIFF_MIN));
     const count = this.rows.length + (this.more ? 1 : 0), name = this.root ? this.root.split("/").pop() : "";
     const found = this.query ? this.rows.filter((c) => this.matches(c)).length : null;
     return v_flex().id("git-graph").size_full().min_h(0).overflow_hidden().bg(t.background).text_color(t.foreground).text_size(13)
       .track_focus(this.handle)
       .on_size_change((size, cx) => { this.size = size; cx.notify(); })
+      // Window-wide, so a drag keeps following the pointer after it leaves the boundary. Positions are window px.
+      .on_window_mouse_move((e, cx) => {
+        const d = this.drag;
+        if (!d) return;
+        if (e.pressed_button !== "left") { this.drag = null; cx.notify(); return; } // released outside the window
+        if (d.axis === "row") this.split = Math.min(1, Math.max(0, (d.from - (e.position.y - d.at) / zoom) / Math.max(1, body)));
+        else this.infoW = d.from + (e.position.x - d.at) / zoom;
+        cx.notify();
+      })
+      .on_window_mouse_up("left", (_e, cx) => { if (this.drag) { this.drag = null; cx.notify(); } })
       .on_key_down((e, cx) => {
         if (e.key === "escape") { if (this.typing) { this.typing = false; this.handle.focus(); } else this.close(); cx.stop_propagation(); cx.notify(); }
         else if (this.typing) return;
@@ -606,7 +637,7 @@ export default class GitGraph extends View {
         else if (e.key === "/") { this.input.focus(); cx.stop_propagation(); }
         else if (e.key === "r") { this.load(cx); cx.stop_propagation(); cx.notify(); }
       })
-      .child(h_flex().h(42).flex_none().px(14).gap(10).items_center().border_b(1).border_color(t.border)
+      .child(h_flex().h(HEADER).flex_none().px(14).gap(10).items_center().border_b(1).border_color(t.border)
         .child(div().flex_none().font_semibold().child("Git Graph"))
         .child(div().flex_none().max_w(200).truncate().text_color(t.muted).child(name))
         .when(Boolean(this.root), (e) => e.child(div().flex_none().max_w(220).truncate().px(6).py(1).rounded(4).border_1().border_color(t.border).text_size(11).text_color(t.muted).child(this.branch ?? "detached HEAD")))
@@ -638,6 +669,6 @@ export default class GitGraph extends View {
             }))
           .child(Scrollbar.vertical("gg-rows").viewport_from_layout().absolute().inset_0()))
         .when(count === 0, (e) => e.child(div().p(14).text_color(t.dim).child(this.error ?? (this.loading ? "Loading history…" : this.root ? "No commits yet" : "No folder")))))
-      .when(Boolean(this.sel), (e) => e.child(this.details(t, detailHeight)));
+      .when(Boolean(this.sel), (e) => e.child(this.grip("row", detailHeight, t)).child(this.details(t, detailHeight - GRIP, infoW)));
   }
 }
