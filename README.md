@@ -1,4 +1,4 @@
-# herdr-git-mods
+# herdr-git-graph
 
 給 Herdr App 用的 mod：`git-graph`。
 
