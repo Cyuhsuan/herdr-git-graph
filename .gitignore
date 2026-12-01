@@ -2,3 +2,6 @@
 *.orig
 *.rej
 .serena/
+# Herdr 載入 mod 時自動寫進資料夾的檔案
+gpui-kit.d.ts
+jsconfig.json
