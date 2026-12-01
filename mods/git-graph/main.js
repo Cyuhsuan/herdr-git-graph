@@ -162,7 +162,13 @@ export default class GitGraph extends View {
         let root = null;
         for (const cwd of folders) {
           const top = await exec("git", ["rev-parse", "--show-toplevel"], { cwd, on }).catch(() => null);
-          if (top?.code === 0) { root = top.stdout.trim(); break; }
+          if (top?.code !== 0) continue;
+          const found = top.stdout.trim();
+          // A folder the repo around it ignores is not part of that repo: a project kept in a bigger
+          // repo's ignored folder has no history of its own, and must not show the outer one's.
+          const ignored = await exec("git", [...READ, "check-ignore", "-q", "--", cwd], { cwd: found, on }).catch(() => null);
+          if (ignored?.code === 0) continue;
+          root = found; break;
         }
         if (!root) { this.root = null; this.rows = []; this.index = new Map(); this.close(); this.error = "No git repository in this space"; return; }
         const git = (args) => exec("git", [...READ, ...args], { cwd: root, on });

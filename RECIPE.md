@@ -26,7 +26,7 @@ Lane colors cycle through twelve theme colors in this order: `ansi4, ansi2, ansi
 
 It shows no agent status; it only shows a repository.
 
-- **Which repo:** `props.folder` if given. Otherwise the working folders of its space's terminals in tab order, then the space's own folder; the first one inside a git repo wins. `props.space` names the space; without it, the space holding this tab. It follows its space: when a terminal there moves to another repo, the graph reloads.
+- **Which repo:** `props.folder` if given. Otherwise the working folders of its space's terminals in tab order, then the space's own folder; the first one inside a git repo wins. A folder that the repo around it ignores does not count as inside that repo, so a project kept in a bigger repo's ignored folder shows "No git repository in this space" instead of the outer repo's history. `props.space` names the space; without it, the space holding this tab. It follows its space: when a terminal there moves to another repo, the graph reloads.
 - **Reload:** on any file change under the repo (waits 400ms, then at most one reload per 1.5s), on Refresh, on `r`, and after every action. While the window is hidden it only marks itself stale and reloads when shown again. Repos on another machine are not watched; use Refresh.
 - **Click a commit:** selects it and opens the details; clicking the selected commit closes them. The first changed file's diff opens by itself.
 - **Click a file:** shows that file's diff. For a merge commit the diff is against the first parent.
@@ -56,7 +56,7 @@ It runs one program, `git`, through `exec` with `{ cwd, on }` so it also works f
 
 - Every read is prefixed with `--no-optional-locks -c core.fsmonitor=false -c diff.autoRefreshIndex=false`.
 - History: `git log HEAD --branches --tags --remotes --date-order --decorate=full -n <limit+1>` with the format `%H%x1f%P%x1f%an%x1f%at%x1f%D%x1f%s%x1e`. One extra commit is asked for to know whether more exist. The page size is 300.
-- State: `git rev-parse --show-toplevel`, `git rev-parse --verify -q HEAD`, `git symbolic-ref --short -q HEAD`, `git status --porcelain=v1 -z --no-renames --untracked-files=all`.
+- State: `git rev-parse --show-toplevel`, `git check-ignore -q -- <folder>` (exit 0 means the folder is ignored), `git rev-parse --verify -q HEAD`, `git symbolic-ref --short -q HEAD`, `git status --porcelain=v1 -z --no-renames --untracked-files=all`.
 - A commit's details: `git show -s --format=%an%x1f%ae%x1f%at%x1f%cn%x1f%ct%x1f%B`, then `git diff-tree --root -r -m --first-parent --no-commit-id --no-renames -z` once with `--name-status` and once with `--numstat`.
 - A file's diff: `git show -m --first-parent --format= --no-color --no-ext-diff --no-textconv --no-renames <hash> -- <path>`. For uncommitted changes: `git diff HEAD -- <path>`, or `git diff --no-index -- /dev/null <path>` for an untracked file.
 - Writes: `git fetch --all`, `git switch <name>`, `git pull --ff-only <remote> <branch>`, `git branch -- <name> <hash>`, `git tag -- <name> <hash>`, each with a 120s timeout.
@@ -90,3 +90,4 @@ Lane layout: walk the commits newest first, keeping a list of lanes where each l
 - "New branch here" with a name adds that branch's badge to the selected commit, and the header says "Created branch <name>".
 - Checkout on a remote branch whose local branch is behind shows the pull question; "Pull and switch" ends with the local branch on the remote's commit.
 - In a space with no repo, the block says "No git repository in this space".
+- In a space whose folder has no repo of its own but sits in an ignored folder of another repo, the block says the same, not the other repo's history.
