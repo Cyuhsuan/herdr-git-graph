@@ -4,7 +4,7 @@ English | [繁體中文](README.zh-TW.md)
 
 A mod for Herdr App: `git-graph`.
 
-It draws a repository's history as branch lines. Click a commit to see its message, the files it changed and their diffs. Its buttons are Fetch, Checkout (which asks whether to fast-forward when the local branch is behind its remote), New branch and New tag. Nothing deletes or rewrites history.
+It draws a repository's history as branch lines. Click a commit to see its message, the files it changed and their diffs. Its buttons are Fetch, Checkout (which asks whether to fast-forward when the local branch is behind its remote), New branch and New tag; none of them deletes or rewrites history. A Terminal button splits a terminal pane in the repo under the graph, for typing commands by hand; close it when done.
 
 ![Git Graph](preview.png)
 

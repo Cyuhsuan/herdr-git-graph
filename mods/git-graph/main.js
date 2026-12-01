@@ -1,7 +1,9 @@
 // Git Graph: the repo's history as a lane graph, with a commit's details,
 // changed files and diffs. It changes the repository only through its buttons:
 // Fetch, Checkout (which offers a fast-forward pull when the local branch is behind
-// its remote), New branch and New tag. Nothing here deletes or rewrites history.
+// its remote), New branch and New tag. None of those deletes or rewrites history.
+// The Terminal button splits a terminal pane in the repo under the graph; what is typed there
+// is up to the person.
 //
 // Open it as a tab or a pane: `tab.new {mod: "git-graph"}` or
 // `pane.split {direction, mod: "git-graph", props: {folder}}`. Without a
@@ -9,7 +11,7 @@
 
 import { View, div, svg, PathBuilder } from "gpui-kit";
 import { v_flex, h_flex, InputState, Input, Scrollbar, v_virtual_list, VirtualListScrollHandle } from "gpui-base";
-import { spaces, panes, focused, props, exec, watchFolder, theme, settings, checking, nextCommand, shared, window as appWindow } from "herdr";
+import { spaces, panes, focused, props, exec, run, watchFolder, theme, settings, checking, nextCommand, shared, window as appWindow } from "herdr";
 
 // Reads write nothing under .git, so the folder watch never wakes itself.
 const READ = ["--no-optional-locks", "-c", "core.fsmonitor=false", "-c", "diff.autoRefreshIndex=false"];
@@ -252,6 +254,34 @@ export default class GitGraph extends View {
         }
       } catch (e) { this.note = { ok: false, text: String(e) }; }
       finally { this.busy = false; this.load(cx); cx.notify(); }
+    });
+    cx.notify();
+  }
+
+  // This copy's own pane, or undefined when it is not in one (a layout block).
+  pane() {
+    const copies = panes().filter((p) => p.mod === "git-graph"), f = focused();
+    return copies.find((p) => p.pane === f?.pane) ?? copies.find((p) => p.tab === this.tab);
+  }
+
+  // The Terminal button: splits a pane under the graph with a shell in the repo's root, or
+  // closes the one it opened. The pane is an ordinary one: the app's own controls close and resize it too.
+  terminal(cx) {
+    if (this.term && panes().some((p) => p.pane === this.term)) {
+      run("pane.close", { pane: this.term });
+      this.term = null; cx.notify(); return;
+    }
+    if (this.opening || !this.root) return;
+    this.opening = true;
+    const own = this.pane(), before = new Set(panes().map((p) => p.pane));
+    // A mod pane has no folder for the new terminal to start in, so the shell is told where to go.
+    run("pane.split", { direction: "down", ...(own ? { pane: own.pane } : {}), argv: ["sh", "-c", 'cd "$1" && exec "${SHELL:-sh}"', "sh", this.root] });
+    cx.spawn(async (cx) => {
+      for (let k = 0; k < 25 && !this.term; k++) { // the new pane shows up in panes() a moment later
+        await cx.sleep(80);
+        this.term = panes().find((p) => !before.has(p.pane) && p.terminal && (!own || p.tab === own.tab))?.pane ?? null;
+      }
+      this.opening = false; cx.notify();
     });
     cx.notify();
   }
@@ -646,6 +676,7 @@ export default class GitGraph extends View {
         .when(found !== null, (e) => e.child(div().flex_none().text_size(11).text_color(t.dim).child(`${found} found`)))
         .child(div().id("gg-find").w(280).flex_shrink(1).min_w(120).h(28).px(10).flex().items_center().rounded(7).border_1().border_color(this.typing ? t.accent : t.border).cursor_text()
           .on_mouse_down("left", (_e, cx) => cx.stop_propagation()).child(Input.new(this.input).h_full().text_size(12).text_color(t.foreground)))
+        .child(this.button("gg-terminal", this.opening ? "Opening…" : "Terminal", t, (_e, cx) => this.terminal(cx)))
         .child(this.button("gg-fetch", this.busy ? "Working…" : "Fetch", t, (_e, cx) => this.act(["fetch", "--all"], cx, "Fetched")))
         .child(this.button("gg-refresh", this.loading ? "Loading…" : "Refresh", t, (_e, cx) => { this.where = this.locate(); this.whereKey = JSON.stringify(this.where); this.watching = null; this.load(cx); cx.notify(); })))
       .child(v_flex().h(listHeight).w_full().flex_none().relative()

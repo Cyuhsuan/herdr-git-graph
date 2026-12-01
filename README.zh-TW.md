@@ -4,7 +4,7 @@
 
 給 Herdr App 用的 mod：`git-graph`。
 
-把 repo 歷史畫成分支線圖，點 commit 看內容、改動的檔案與 diff。按鈕有 Fetch、Checkout（本機分支落後遠端時會問要不要快轉）、New branch、New tag；不刪除也不改寫歷史。
+把 repo 歷史畫成分支線圖，點 commit 看內容、改動的檔案與 diff。按鈕有 Fetch、Checkout（本機分支落後遠端時會問要不要快轉）、New branch、New tag，這些都不刪除也不改寫歷史。另有 Terminal 按鈕，在線圖下方分割出一個位於 repo 的終端機 pane，可以手動輸入指令，用完關掉。
 
 ![Git Graph](preview.png)
 

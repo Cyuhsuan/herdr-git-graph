@@ -1,6 +1,6 @@
 # Git Graph
 
-A tab or pane that draws a git repository's history as colored branch lines, one commit per row. Click a commit and the lower half shows who made it, its branches and tags, the files it changed and the diff of one file. Four buttons change the repository: Fetch, Checkout, New branch and New tag. Nothing deletes or rewrites history.
+A tab or pane that draws a git repository's history as colored branch lines, one commit per row. Click a commit and the lower half shows who made it, its branches and tags, the files it changed and the diff of one file. Four buttons change the repository: Fetch, Checkout, New branch and New tag; none of them deletes or rewrites history. A fifth, Terminal, splits a terminal pane in the repo under the graph, for typing commands by hand.
 
 ![Git Graph](preview.png)
 
@@ -8,7 +8,7 @@ A tab or pane that draws a git repository's history as colored branch lines, one
 
 Top to bottom, in a block that fills its pane. All colors come from the theme, so it follows light, dark and custom themes. Base text is 13px.
 
-1. **Header**, 42px high, bottom border. Left to right: "Git Graph" in semibold; the repo folder's name, muted; the current branch in a small bordered pill (11px), or "detached HEAD"; a spacer; the result of the last action (11px, green when it worked, red when it failed); "N found" while the find box has text; the find box (280px wide, shrinks to 120px, placeholder "Find: message, author, hash, branch", accent border while typing); a "Fetch" button; a "Refresh" button. Buttons are 26px high, bordered, 12px muted text.
+1. **Header**, 42px high, bottom border. Left to right: "Git Graph" in semibold; the repo folder's name, muted; the current branch in a small bordered pill (11px), or "detached HEAD"; a spacer; the result of the last action (11px, green when it worked, red when it failed); "N found" while the find box has text; the find box (280px wide, shrinks to 120px, placeholder "Find: message, author, hash, branch", accent border while typing); a "Terminal" button ("Opening…" while its pane is on the way); a "Fetch" button; a "Refresh" button. Buttons are 26px high, bordered, 12px muted text.
 2. **Commit list**, a virtual list of 30px rows. Each row, left to right:
    - the graph cell: lanes 14px apart after 10px of padding, lines 1.5px thick, a 10px dot on the commit's lane. Straight lines stay in their lane; a line that changes lane is a cubic curve. The dot is hollow (background fill, 1.5px colored border) for the current HEAD commit and for uncommitted changes, filled for every other commit.
    - ref badges, 18px high, 11px text, 4px radius, at most 220px wide: a local branch takes its lane's color, a remote branch is muted, a tag is yellow (`ansi3`) and starts with 🏷. The checked-out branch is filled solid with background-colored semibold text; the others have a border and a faint tint.
@@ -35,6 +35,7 @@ It shows no agent status; it only shows a repository.
 - **Click a parent hash:** scrolls that parent to the middle of the list and selects it.
 - **Keys** (while the block has focus and no text box is being typed in): `down` or `j` next commit, `up` or `k` previous, `/` focus the find box, `r` reload, `escape` close the details. In a text box, `escape` leaves the box.
 - **Find:** typing dims every row that doesn't match (30% opacity) and shows the count; it matches subject, author, full hash and ref names, ignoring case. `enter` jumps to the next match and wraps around.
+- **Terminal:** the header's "Terminal" button splits the graph's pane downward and starts the machine's shell in the repo's root folder there. It is an ordinary terminal pane: anything can be typed and run in it, it stays with the graph's tab, and the app's own controls resize and close it. Pressing the button again closes the pane it opened; if that pane is already gone, it opens a new one. The graph reloads from the folder watch as commands change the repo.
 - **Fetch:** runs `git fetch --all`. The button reads "Working…" until it ends.
 - **Checkout a local branch:** `git switch <name>`.
 - **Checkout a remote branch:** if a local branch of the same name is behind it, a box asks "Local X is N commits behind origin/X. Pull to update it and switch to it?" with "Pull and switch" and "Cancel". Pull and switch runs `git switch`, then `git pull --ff-only`. With no local branch, or one that is not behind, it just switches.
@@ -51,7 +52,7 @@ One mod, `mods/git-graph/`, with no layout of its own:
 
 Open it with `tab.new { mod: "git-graph" }` or `pane.split { direction, mod: "git-graph", props: { folder } }`. Props: `folder` (a path) and `space` (a space id), both optional.
 
-From `gpui-kit`: `View`, `div`, `svg`, `PathBuilder`. From `gpui-base`: `v_flex`, `h_flex`, `InputState`, `Input`, `Scrollbar`, `v_virtual_list`, `VirtualListScrollHandle`. From `herdr`: `spaces`, `panes`, `focused`, `props`, `exec`, `watchFolder`, `theme`, `settings`, `checking`, `nextCommand`, `shared`, `window`.
+From `gpui-kit`: `View`, `div`, `svg`, `PathBuilder`. From `gpui-base`: `v_flex`, `h_flex`, `InputState`, `Input`, `Scrollbar`, `v_virtual_list`, `VirtualListScrollHandle`. From `herdr`: `spaces`, `panes`, `focused`, `props`, `exec`, `run`, `watchFolder`, `theme`, `settings`, `checking`, `nextCommand`, `shared`, `window`.
 
 It runs one program, `git`, through `exec` with `{ cwd, on }` so it also works for a space on another machine. It never reaches the network itself; `git fetch` and `git pull` do.
 
@@ -60,6 +61,7 @@ It runs one program, `git`, through `exec` with `{ cwd, on }` so it also works f
 - State: `git rev-parse --show-toplevel`, `git check-ignore -q -- <folder>` (exit 0 means the folder is ignored), `git rev-parse --verify -q HEAD`, `git symbolic-ref --short -q HEAD`, `git status --porcelain=v1 -z --no-renames --untracked-files=all`.
 - A commit's details: `git show -s --format=%an%x1f%ae%x1f%at%x1f%cn%x1f%ct%x1f%B`, then `git diff-tree --root -r -m --first-parent --no-commit-id --no-renames -z` once with `--name-status` and once with `--numstat`.
 - A file's diff: `git show -m --first-parent --format= --no-color --no-ext-diff --no-textconv --no-renames <hash> -- <path>`. For uncommitted changes: `git diff HEAD -- <path>`, or `git diff --no-index -- /dev/null <path>` for an untracked file.
+- The terminal: `run("pane.split", { direction: "down", pane: <its own pane>, argv: ["sh", "-c", 'cd "$1" && exec "${SHELL:-sh}"', "sh", <root>] })`, and `run("pane.close", { pane })` to close it. Its own pane is the `git-graph` pane in `panes()` that has the focus, else the one in its tab; with none (the mod in a layout block) `pane` is left out and the focused pane is split.
 - Writes: `git fetch --all`, `git switch <name>`, `git pull --ff-only <remote> <branch>`, `git branch -- <name> <hash>`, `git tag -- <name> <hash>`, each with a 120s timeout.
 
 Lane layout: walk the commits newest first, keeping a list of lanes where each lane waits for one commit hash. A commit takes the leftmost lane waiting for it, or the first free slot. Its first parent continues in the same lane and color; every other parent takes a free slot and a new color. When a first parent is already awaited by a lane further right, the commit's lane keeps going straight and the other lane bends into it, so the leftmost line never bends. Each row stores its line pieces as `{ x0, y0, x1, y1, color }` in lane and row-fraction units, grouped by color into one stroked path per color.
@@ -77,6 +79,10 @@ Lane layout: walk the commits newest first, keeping a list of lanes where each l
 - A `git-graph.goto` request is noticed during render, and selecting asks for a re-render, which a render may not do. The request is handled in a task right after the render.
 - Centring a row is asked again every 80ms (for up to 10 seconds) until the list reports the row in the middle: selecting opens the details and shrinks the list, and the graph may be in a tab that is not showing yet, where a scroll request is lost. A found commit also clears an earlier "not in the loaded history" message.
 - A boundary drag starts on the boundary's `on_mouse_down` and is followed by `on_window_mouse_move` and `on_window_mouse_up` on the root, so it keeps going when the pointer leaves the 5px strip. Pointer positions are window pixels: divide the distance by `settings().zoom`. A move that reports no left button ends the drag, for a release outside the window.
+- A mod cannot draw a terminal inside its own block, which is why the terminal is a pane of its own. Its border is the layout's pane look, the same as every other pane's.
+- A mod pane has no folder, so a pane split from it would not start in the repo: the shell is started through `sh`, which changes to the repo's root first.
+- `pane.split` returns nothing. The new pane is found by comparing `panes()` before and after (asked every 80ms for up to 2 seconds): the one in the same tab that was not there before and has a terminal.
+- The terminal can do anything a shell can, including deleting and rewriting history. It is the one part of the mod with no guard.
 - Limits: a diff shows its first 3000 lines, and lines longer than 2000 characters are cut; a commit lists at most 1000 files; renames show as a delete and an add (`--no-renames`).
 - The find box searches only the loaded commits, not the whole history.
 - It assumes `git` is on the PATH of the machine the space is on. Checkout fails with git's own message when uncommitted changes are in the way; the message shows in the header.
@@ -91,6 +97,7 @@ Lane layout: walk the commits newest first, keeping a list of lanes where each l
 - Editing a file in the repo adds "Uncommitted changes (1)" as the first row within about two seconds, without pressing Refresh.
 - Clicking a commit opens the details with its files and the first file's diff; clicking it again closes them.
 - Dragging the line above the details makes the list taller and the details shorter (or the reverse); dragging the line between the commit details and the diff changes the left column's width. Both stay put after release.
+- "Terminal" adds a terminal pane under the graph with a shell prompt in the repo's root folder; `git status` there prints the repo's status. Pressing "Terminal" again closes that pane, and the graph takes the space back.
 - Typing in the find box dims the rows that don't match and shows "N found"; `enter` moves to the next match.
 - "New branch here" with a name adds that branch's badge to the selected commit, and the header says "Created branch <name>".
 - Checkout on a remote branch whose local branch is behind shows the pull question; "Pull and switch" ends with the local branch on the remote's commit.
