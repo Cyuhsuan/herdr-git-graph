@@ -73,4 +73,4 @@ const graphButton = () => {
 
 ## 授權
 
-程式碼以 MIT 授權釋出，見 `LICENSE`。`mods/git-graph/` 裡的 `check.svg`、`copy.svg`、`checkout.svg`、`branch-plus.svg`、`tag-plus.svg` 取自 Lucide，授權聲明在 `mods/git-graph/LICENSE-Lucide.txt`；`graph.svg` 是自己畫的。
+程式碼以 MIT 授權釋出，見 `LICENSE`。`mods/git-graph/` 裡的 `check.svg`、`copy.svg`、`checkout.svg`（Lucide 的 `log-in`）、`branch-plus.svg`（`git-branch-plus`）取自 Lucide，`tag-plus.svg` 改自 Lucide 的 `tag-plus`（加號位置不同），授權聲明在 `mods/git-graph/LICENSE-Lucide.txt`；`graph.svg` 是自己畫的。
