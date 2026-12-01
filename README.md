@@ -67,7 +67,7 @@ Then add `.child(graphButton())` to that row's chain of buttons. This is not par
 
 ### Letting another mod jump to a commit
 
-Set the shared state `git-graph.goto` to `{ space, sha, at: Date.now() }`. The Git Graph in that space scrolls to that commit and selects it.
+Set the shared state `git-graph.goto` to `{ space, sha, at: Date.now() }`. The Git Graph in that space scrolls that commit to the middle of the list and selects it.
 
 ## Maintaining
 

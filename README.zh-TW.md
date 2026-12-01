@@ -67,7 +67,7 @@ const graphButton = () => {
 
 ### 讓別的 mod 叫它跳到某個 commit
 
-把共享狀態 `git-graph.goto` 設成 `{ space, sha, at: Date.now() }`，那個 space 的 Git Graph 就會捲到並選取該 commit。
+把共享狀態 `git-graph.goto` 設成 `{ space, sha, at: Date.now() }`，那個 space 的 Git Graph 就會把該 commit 捲到列表中間並選取。
 
 ## 維護
 

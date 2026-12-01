@@ -18,6 +18,7 @@ const LINE = 1.5, DOT = 10; // the graph's line thickness and commit dot size
 const WORKTREE = "WORKTREE";
 const INFO_W = 420, SLOT = 26; // the commit details column, and one icon button's square
 const ICONS = "mods/git-graph";
+const MARK = "#ffb86c"; // light orange: the selected row's bar and tint, the same in every theme
 // Another mod asks a space's graph to show a commit: setShared(GOTO, { space, sha, at: Date.now() }).
 const GOTO = "git-graph.goto", GOTO_LIMIT = 4800;
 const US = "\x1f", RS = "\x1e";
@@ -372,7 +373,8 @@ export default class GitGraph extends View {
     this.asked = ask.at;
     if (ask.space !== this.space()?.id || Date.now() - ask.at > 15000) return;
     this.wanted = ask.sha;
-    if (!this.loading) this.reveal(cx);
+    // render() calls this, and selecting re-renders, which a render may not ask for: do it right after.
+    if (!this.loading) cx.spawn(async (cx) => { await cx.sleep(0); if (!this.loading) this.reveal(cx); cx.notify(); });
   }
 
   // Selects the wanted commit, loading older history until it shows up.
@@ -382,8 +384,8 @@ export default class GitGraph extends View {
     const i = this.index.get(sha);
     if (i !== undefined) {
       this.wanted = null;
-      this.scroll.scroll_to_item(Math.max(0, i - 3));
-      this.select(sha, cx, true);
+      if (this.note && !this.note.ok) this.note = null; // an earlier "not in the loaded history"
+      this.center(sha, cx);
     } else if (this.more && this.limit < GOTO_LIMIT) {
       this.limit *= 2; this.again = true; // load() reruns when the one in flight ends
       if (!this.loading) { this.again = false; this.load(cx); }
@@ -391,6 +393,30 @@ export default class GitGraph extends View {
       this.wanted = null;
       this.note = { ok: false, text: `Commit ${sha.slice(0, 8)} is not in the loaded history` };
     }
+  }
+
+  // Selects a loaded commit and puts its row in the middle of the list. Selecting opens the
+  // details, which shrinks the list, and the graph may be in a tab that is not showing yet, so
+  // this asks again until the list reports the row in the middle (for up to 10 seconds).
+  center(hash, cx) {
+    const at = () => this.index.get(hash);
+    const put = () => { const i = at(); if (i !== undefined) this.scroll.scroll_to_item(i, "center"); };
+    const centred = () => {
+      const i = at(), view = this.scroll.viewport_size().height, all = this.scroll.content_size().height;
+      if (i === undefined || !(view > 0)) return false;
+      const want = Math.min(Math.max((i + 0.5) * ROW - view / 2, 0), Math.max(0, all - view));
+      return Math.abs(Math.abs(this.scroll.offset().y) - want) <= ROW;
+    };
+    this.select(hash, cx, true);
+    put();
+    const turn = this.centering = (this.centering ?? 0) + 1;
+    cx.spawn(async (cx) => {
+      for (let k = 0, held = 0; k < 125 && held < 3; k++) {
+        await cx.sleep(80);
+        if (this.centering !== turn || this.sel !== hash) return;
+        if (centred()) held++; else { held = 0; put(); cx.notify(); }
+      }
+    });
   }
 
   matches(c) { return !this.query || c.find.includes(this.query); }
@@ -449,7 +475,8 @@ export default class GitGraph extends View {
     const selected = this.sel === c.hash, working = c.hash === WORKTREE;
     const color = c.color < 0 ? t.dim : colors[c.color % colors.length];
     return h_flex().id(`commit-${c.hash}`).w_full().h(ROW).flex_none().items_center().gap(8).pr(12).cursor_pointer()
-      .when(selected, (e) => e.bg(t.selected)).when(!this.matches(c), (e) => e.opacity(0.3)).hover((s) => s.bg(t.hover))
+      .border_l(3).border_color(MARK + (selected ? "" : "00")) // every row keeps the bar's width, so text never shifts
+      .when(selected, (e) => e.bg(MARK + "40")).when(!this.matches(c), (e) => e.opacity(0.3)).hover((s) => s.bg(t.hover))
       .child(this.graph(c, t, colors, lanes))
       .child(h_flex().flex_1().min_w(0).gap(6).items_center()
         .children(c.refs.map((ref) => this.badge(ref, t, color)))
@@ -487,7 +514,7 @@ export default class GitGraph extends View {
       if (d.committer && d.committer !== d.author) meta = meta.child(div().text_size(11).text_color(t.dim).child(`Committed by ${d.committer} · ${when(d.committed)}`));
       if (commit?.parents.length) meta = meta.child(h_flex().gap(6).text_size(11).text_color(t.dim).child("Parents:")
         .children(commit.parents.map((p) => div().id(`gg-parent-${p}`).font_family(mono).text_color(t.accent).cursor_pointer()
-          .on_click((_e, cx) => { const i = this.index.get(p); if (i !== undefined) { this.scroll.scroll_to_item(Math.max(0, i - 3)); this.select(p, cx, true); } }).child(p.slice(0, 7)))));
+          .on_click((_e, cx) => { const i = this.index.get(p); if (i !== undefined) this.center(p, cx); }).child(p.slice(0, 7)))));
     }
     meta = meta.child(v_flex().pt(4).children(d.message.map((text, i) => div().when(i === 0, (e) => e.font_semibold()).min_h(18).child(text || " "))));
     let actions = null;

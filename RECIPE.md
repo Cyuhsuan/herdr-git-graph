@@ -28,17 +28,17 @@ It shows no agent status; it only shows a repository.
 
 - **Which repo:** `props.folder` if given. Otherwise the working folders of its space's terminals in tab order, then the space's own folder; the first one inside a git repo wins. A folder that the repo around it ignores does not count as inside that repo, so a project kept in a bigger repo's ignored folder shows "No git repository in this space" instead of the outer repo's history. `props.space` names the space; without it, the space holding this tab. It follows its space: when a terminal there moves to another repo, the graph reloads.
 - **Reload:** on any file change under the repo (waits 400ms, then at most one reload per 1.5s), on Refresh, on `r`, and after every action. While the window is hidden it only marks itself stale and reloads when shown again. Repos on another machine are not watched; use Refresh.
-- **Click a commit:** selects it and opens the details; clicking the selected commit closes them. The first changed file's diff opens by itself.
+- **Click a commit:** selects it and opens the details. The selected row has a light orange (`#ffb86c`) background at 25% opacity and a 3px bar of the same orange on its left edge, whatever the theme; clicking the selected commit closes them. The first changed file's diff opens by itself.
 - **Click a file:** shows that file's diff. For a merge commit the diff is against the first parent.
 - **Click the full hash, or a ref's copy button:** copies it. The button shows a check and "copied".
-- **Click a parent hash:** scrolls to and selects that parent.
+- **Click a parent hash:** scrolls that parent to the middle of the list and selects it.
 - **Keys** (while the block has focus and no text box is being typed in): `down` or `j` next commit, `up` or `k` previous, `/` focus the find box, `r` reload, `escape` close the details. In a text box, `escape` leaves the box.
 - **Find:** typing dims every row that doesn't match (30% opacity) and shows the count; it matches subject, author, full hash and ref names, ignoring case. `enter` jumps to the next match and wraps around.
 - **Fetch:** runs `git fetch --all`. The button reads "Working…" until it ends.
 - **Checkout a local branch:** `git switch <name>`.
 - **Checkout a remote branch:** if a local branch of the same name is behind it, a box asks "Local X is N commits behind origin/X. Pull to update it and switch to it?" with "Pull and switch" and "Cancel". Pull and switch runs `git switch`, then `git pull --ff-only`. With no local branch, or one that is not behind, it just switches.
 - **New branch here / New tag here:** the two icons become a name box with "Create branch" (or "Create tag") and "Cancel". `enter` or the button creates it on the selected commit. It does not switch to the new branch.
-- **Another mod asks for a commit:** when shared state `git-graph.goto` is set to `{ space, sha, at }` for this graph's space within the last 15 seconds, it scrolls to that commit and selects it, loading older history (doubling, up to 4800 commits) until it finds it. If it never does, the header says "Commit abcd1234 is not in the loaded history".
+- **Another mod asks for a commit:** when shared state `git-graph.goto` is set to `{ space, sha, at }` for this graph's space within the last 15 seconds, it scrolls that commit to the middle of the list and selects it, loading older history (doubling, up to 4800 commits) until it finds it. If it never does, the header says "Commit abcd1234 is not in the loaded history".
 
 ## Built from
 
@@ -73,6 +73,8 @@ Lane layout: walk the commits newest first, keeping a list of lanes where each l
 - A row's graph cell is as wide as the widest row currently on screen, so every row's text starts at the same x and no lane is clipped. The width is recomputed per visible range.
 - Results that arrive late are dropped: every async step checks that the selected commit (and file) is still the one it was started for.
 - A `git-graph.goto` request older than 15 seconds is ignored, because shared state outlives a restart.
+- A `git-graph.goto` request is noticed during render, and selecting asks for a re-render, which a render may not do. The request is handled in a task right after the render.
+- Centring a row is asked again every 80ms (for up to 10 seconds) until the list reports the row in the middle: selecting opens the details and shrinks the list, and the graph may be in a tab that is not showing yet, where a scroll request is lost. A found commit also clears an earlier "not in the loaded history" message.
 - Limits: a diff shows its first 3000 lines, and lines longer than 2000 characters are cut; a commit lists at most 1000 files; renames show as a delete and an add (`--no-renames`).
 - The find box searches only the loaded commits, not the whole history.
 - It assumes `git` is on the PATH of the machine the space is on. Checkout fails with git's own message when uncommitted changes are in the way; the message shows in the header.
