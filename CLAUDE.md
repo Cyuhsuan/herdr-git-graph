@@ -40,3 +40,17 @@ RECIPE.md's "Watch out" section lists further non-obvious constraints (tab rende
 When behavior or look changes, update `RECIPE.md` and `preview.png` in the same change, and both READMEs if user-facing. If the mod folder is renamed, the `ICONS` path in `main.js` must change too. Icons from Lucide must keep their notice in `LICENSE-Lucide.txt`.
 
 Commit messages are fully in English with a conventional prefix (e.g. `feat: add terminal pane button`). Older commits have Chinese subjects; don't follow them.
+
+## Agent skills
+
+### Issue tracker
+
+Issues live in GitHub Issues (`Cyuhsuan/herdr-git-graph`), managed with the `gh` CLI. See `docs/agents/issue-tracker.md`.
+
+### Triage labels
+
+The five default triage labels, each named after its role. See `docs/agents/triage-labels.md`.
+
+### Domain docs
+
+Single-context: `GLOSSARY.md` and `docs/adr/` at the repo root, created when first needed. See `docs/agents/domain.md`.
