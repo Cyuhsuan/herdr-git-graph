@@ -1,49 +1,51 @@
 # herdr-git-graph
 
-給 Herdr App 用的 mod：`git-graph`。
+English | [繁體中文](README.zh-TW.md)
 
-把 repo 歷史畫成分支線圖，點 commit 看內容、改動的檔案與 diff。按鈕有 Fetch、Checkout（本機分支落後遠端時會問要不要快轉）、New branch、New tag；不刪除也不改寫歷史。
+A mod for Herdr App: `git-graph`.
+
+It draws a repository's history as branch lines. Click a commit to see its message, the files it changed and their diffs. Its buttons are Fetch, Checkout (which asks whether to fast-forward when the local branch is behind its remote), New branch and New tag. Nothing deletes or rewrites history.
 
 ![Git Graph](preview.png)
 
-## 安裝
+## Install
 
-把 mod 資料夾複製到 Herdr App 的設定目錄，再檢查一次：
+Copy the mod folder into Herdr App's config folder, then check it:
 
 ```sh
 cp -R mods/git-graph ~/.config/herdr-app/mods/git-graph
 herdr-app check ~/.config/herdr-app/mods/git-graph
 ```
 
-`~/.config/herdr-app/mods/git-graph` 已經存在時先備份或改名，不要直接蓋掉。
+If `~/.config/herdr-app/mods/git-graph` already exists, back it up or rename it first. Don't overwrite it.
 
-也可以請 agent 代裝：把這個 repo 的網址，或上架後的 `herdr.dev/mods/<owner>/<name>` 交給它。
+You can also ask an agent to add it: give it this repo's URL, or `herdr.dev/mods/<owner>/<name>` once the mod is listed.
 
-## Herdr 社群
+## Herdr community
 
-這個 repo 照 Herdr 社群的格式擺放，可以上架到 herdr.dev/mods：
+This repo follows the Herdr community layout, so it can be listed at herdr.dev/mods:
 
-| 檔案 | 用途 |
+| File | Purpose |
 |---|---|
-| `mods/git-graph/` | mod 本體，別人安裝時整個資料夾複製到自己的 `mods/` |
-| `RECIPE.md` | 讓 agent 從空資料夾重建這個 mod 的說明 |
-| `preview.png` | 預覽圖 |
+| `mods/git-graph/` | The mod itself. Installing it means copying this folder into your own `mods/` |
+| `RECIPE.md` | The brief an agent uses to build this mod from an empty folder |
+| `preview.png` | The preview image |
 
-repo 公開並加上 `herdr-mod` topic 後，一小時內會出現在 herdr.dev/mods。
+A public repo with the `herdr-mod` topic shows up at herdr.dev/mods within the hour.
 
-## 接線
+## Wiring it up
 
-裝好之後，Git Graph 已經可以從指令面板（`cmd-shift-p`，搜尋 Git Graph）開啟。其餘入口要自己接，下面兩種各自獨立，挑需要的做。改之前先備份檔案。
+Once installed, Git Graph opens from the command palette (`cmd-shift-p`, search for Git Graph). Other ways in are yours to add. The ones below are independent, so pick what you need. Back up each file before you edit it.
 
-### 快捷鍵（`keys.json` 的 `global`）
+### A shortcut (`global` in `keys.json`)
 
 ```json
 "cmd-shift-g": { "command": "tab.new", "args": { "name": "git graph", "mod": "git-graph" } }
 ```
 
-### 分頁列加一顆 Graph 按鈕
+### A Graph button in the tab bar
 
-同樣先複製內建的 `tabs`（`herdr-app do mod.clone '{"name":"tabs","as":"my-tabs"}'`），並把版面裡的 `"mod": "tabs"` 改成 `"mod": "my-tabs"`。然後在 `mods/my-tabs/main.js` 裡、其他面板按鈕旁邊加上：
+Clone the built-in `tabs` mod first (`herdr-app do mod.clone '{"name":"tabs","as":"my-tabs"}'`) and change `"mod": "tabs"` to `"mod": "my-tabs"` in your layout. Then, in `mods/my-tabs/main.js`, add this next to the other panel buttons:
 
 ```js
 // Graph: this space's Git Graph tab. Shows it, or opens one.
@@ -61,16 +63,16 @@ const graphButton = () => {
 };
 ```
 
-並在那一列按鈕的鏈式呼叫裡加 `.child(graphButton())`。這段沒有收進 mod，因為它改的是每個人自己的 `tabs` 複本。
+Then add `.child(graphButton())` to that row's chain of buttons. This is not part of the mod, because it changes your own copy of `tabs`.
 
-### 讓別的 mod 叫它跳到某個 commit
+### Letting another mod jump to a commit
 
-把共享狀態 `git-graph.goto` 設成 `{ space, sha, at: Date.now() }`，那個 space 的 Git Graph 就會捲到並選取該 commit。
+Set the shared state `git-graph.goto` to `{ space, sha, at: Date.now() }`. The Git Graph in that space scrolls to that commit and selects it.
 
-## 維護
+## Maintaining
 
-直接改 `mods/git-graph/`，複製到設定目錄後跑 `herdr-app check`。行為或外觀有變就一併更新 `RECIPE.md` 與 `preview.png`。
+Edit `mods/git-graph/` directly, copy it into the config folder and run `herdr-app check`. When the behavior or the look changes, update `RECIPE.md` and `preview.png` too.
 
-## 授權
+## License
 
-程式碼以 MIT 授權釋出，見 `LICENSE`。`mods/git-graph/` 裡的 `check.svg`、`copy.svg`、`checkout.svg`（Lucide 的 `log-in`）、`branch-plus.svg`（`git-branch-plus`）取自 Lucide，`tag-plus.svg` 改自 Lucide 的 `tag-plus`（加號位置不同），授權聲明在 `mods/git-graph/LICENSE-Lucide.txt`；`graph.svg` 是自己畫的。
+The code is released under the MIT License; see `LICENSE`. In `mods/git-graph/`, `check.svg`, `copy.svg`, `checkout.svg` (Lucide's `log-in`) and `branch-plus.svg` (`git-branch-plus`) come from Lucide, and `tag-plus.svg` is adapted from Lucide's `tag-plus` with the plus in a different place. Their license notice is in `mods/git-graph/LICENSE-Lucide.txt`. `graph.svg` is original.
