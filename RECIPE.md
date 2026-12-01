@@ -1,0 +1,92 @@
+# Git Graph
+
+A tab or pane that draws a git repository's history as colored branch lines, one commit per row. Click a commit and the lower half shows who made it, its branches and tags, the files it changed and the diff of one file. Four buttons change the repository: Fetch, Checkout, New branch and New tag. Nothing deletes or rewrites history.
+
+![Git Graph](preview.png)
+
+## What you see
+
+Top to bottom, in a block that fills its pane. All colors come from the theme, so it follows light, dark and custom themes. Base text is 13px.
+
+1. **Header**, 42px high, bottom border. Left to right: "Git Graph" in semibold; the repo folder's name, muted; the current branch in a small bordered pill (11px), or "detached HEAD"; a spacer; the result of the last action (11px, green when it worked, red when it failed); "N found" while the find box has text; the find box (280px wide, shrinks to 120px, placeholder "Find: message, author, hash, branch", accent border while typing); a "Fetch" button; a "Refresh" button. Buttons are 26px high, bordered, 12px muted text.
+2. **Commit list**, a virtual list of 30px rows. Each row, left to right:
+   - the graph cell: lanes 14px apart after 10px of padding, lines 1.5px thick, a 10px dot on the commit's lane. Straight lines stay in their lane; a line that changes lane is a cubic curve. The dot is hollow (background fill, 1.5px colored border) for the current HEAD commit and for uncommitted changes, filled for every other commit.
+   - ref badges, 18px high, 11px text, 4px radius, at most 220px wide: a local branch takes its lane's color, a remote branch is muted, a tag is yellow (`ansi3`) and starts with 🏷. The checked-out branch is filled solid with background-colored semibold text; the others have a border and a faint tint.
+   - the subject, truncated.
+   - author (120px, muted), date as `YYYY-MM-DD HH:MM` (112px, 11px, dim), the 7-character hash (58px, 11px, dim, monospace). Author and hash are hidden when the block is narrower than 620px.
+   - When the working tree has changes, the first row is "Uncommitted changes (N)" in muted text with a dim line down to HEAD.
+   - When more history exists, the last row is "Load 300 more commits" in the accent color.
+3. **Details**, shown only while a commit is selected. It takes 48% of the height below the header (at least 180px), with a top border.
+   - Left column, 420px, scrolls: the full hash in accent monospace with "click to copy" beside it; `Author <email> · date`; "Committed by ..." when the committer differs; "Parents:" with each parent's short hash in accent; the full message, first line semibold. Then one row per branch and tag on the commit: its kind (`branch`, `remote`, `tag`), its name, a copy icon button and a checkout icon button (26px squares). The current branch shows a green check instead of checkout; a tag has no checkout. Below them, two icon buttons: "New branch here" and "New tag here". Then the changed files: a status letter (A green, D and U red, M in the theme's `blocked` color), the folder part dim, the file name, `+N` green and `−N` red.
+   - Right column: a 28px bar with the open file's path and a "Close" button, then the diff in the terminal font. Hunk headers sit on a raised band; added lines have a faint green background, removed lines a faint red one; a right-aligned line-number gutter; long lines scroll horizontally.
+
+Lane colors cycle through twelve theme colors in this order: `ansi4, ansi2, ansi3, ansi5, ansi6, ansi1, ansi12, ansi10, ansi11, ansi13, ansi14, ansi9`.
+
+## How it behaves
+
+It shows no agent status; it only shows a repository.
+
+- **Which repo:** `props.folder` if given. Otherwise the working folders of its space's terminals in tab order, then the space's own folder; the first one inside a git repo wins. `props.space` names the space; without it, the space holding this tab. It follows its space: when a terminal there moves to another repo, the graph reloads.
+- **Reload:** on any file change under the repo (waits 400ms, then at most one reload per 1.5s), on Refresh, on `r`, and after every action. While the window is hidden it only marks itself stale and reloads when shown again. Repos on another machine are not watched; use Refresh.
+- **Click a commit:** selects it and opens the details; clicking the selected commit closes them. The first changed file's diff opens by itself.
+- **Click a file:** shows that file's diff. For a merge commit the diff is against the first parent.
+- **Click the full hash, or a ref's copy button:** copies it. The button shows a check and "copied".
+- **Click a parent hash:** scrolls to and selects that parent.
+- **Keys** (while the block has focus and no text box is being typed in): `down` or `j` next commit, `up` or `k` previous, `/` focus the find box, `r` reload, `escape` close the details. In a text box, `escape` leaves the box.
+- **Find:** typing dims every row that doesn't match (30% opacity) and shows the count; it matches subject, author, full hash and ref names, ignoring case. `enter` jumps to the next match and wraps around.
+- **Fetch:** runs `git fetch --all`. The button reads "Working…" until it ends.
+- **Checkout a local branch:** `git switch <name>`.
+- **Checkout a remote branch:** if a local branch of the same name is behind it, a box asks "Local X is N commits behind origin/X. Pull to update it and switch to it?" with "Pull and switch" and "Cancel". Pull and switch runs `git switch`, then `git pull --ff-only`. With no local branch, or one that is not behind, it just switches.
+- **New branch here / New tag here:** the two icons become a name box with "Create branch" (or "Create tag") and "Cancel". `enter` or the button creates it on the selected commit. It does not switch to the new branch.
+- **Another mod asks for a commit:** when shared state `git-graph.goto` is set to `{ space, sha, at }` for this graph's space within the last 15 seconds, it scrolls to that commit and selects it, loading older history (doubling, up to 4800 commits) until it finds it. If it never does, the header says "Commit abcd1234 is not in the loaded history".
+
+## Built from
+
+One mod, `mods/git-graph/`, with no layout of its own:
+
+- `mod.json`: `"place": "none"`, `"focusable": true`, and one palette entry, "Git Graph", that runs `tab.new { name: "git graph", mod: "git-graph" }`.
+- `main.js`: one `View` class.
+- Six stroke icons, 24×24 view box, `currentColor`, in the Lucide style: `graph.svg` (for a button that opens the graph), `copy.svg`, `check.svg`, `checkout.svg`, `branch-plus.svg`, `tag-plus.svg`. The code loads them from `mods/git-graph/`.
+
+Open it with `tab.new { mod: "git-graph" }` or `pane.split { direction, mod: "git-graph", props: { folder } }`. Props: `folder` (a path) and `space` (a space id), both optional.
+
+From `gpui-kit`: `View`, `div`, `svg`, `PathBuilder`. From `gpui-base`: `v_flex`, `h_flex`, `InputState`, `Input`, `Scrollbar`, `v_virtual_list`, `VirtualListScrollHandle`. From `herdr`: `spaces`, `panes`, `focused`, `props`, `exec`, `watchFolder`, `theme`, `settings`, `checking`, `nextCommand`, `shared`, `window`.
+
+It runs one program, `git`, through `exec` with `{ cwd, on }` so it also works for a space on another machine. It never reaches the network itself; `git fetch` and `git pull` do.
+
+- Every read is prefixed with `--no-optional-locks -c core.fsmonitor=false -c diff.autoRefreshIndex=false`.
+- History: `git log HEAD --branches --tags --remotes --date-order --decorate=full -n <limit+1>` with the format `%H%x1f%P%x1f%an%x1f%at%x1f%D%x1f%s%x1e`. One extra commit is asked for to know whether more exist. The page size is 300.
+- State: `git rev-parse --show-toplevel`, `git rev-parse --verify -q HEAD`, `git symbolic-ref --short -q HEAD`, `git status --porcelain=v1 -z --no-renames --untracked-files=all`.
+- A commit's details: `git show -s --format=%an%x1f%ae%x1f%at%x1f%cn%x1f%ct%x1f%B`, then `git diff-tree --root -r -m --first-parent --no-commit-id --no-renames -z` once with `--name-status` and once with `--numstat`.
+- A file's diff: `git show -m --first-parent --format= --no-color --no-ext-diff --no-textconv --no-renames <hash> -- <path>`. For uncommitted changes: `git diff HEAD -- <path>`, or `git diff --no-index -- /dev/null <path>` for an untracked file.
+- Writes: `git fetch --all`, `git switch <name>`, `git pull --ff-only <remote> <branch>`, `git branch -- <name> <hash>`, `git tag -- <name> <hash>`, each with a 120s timeout.
+
+Lane layout: walk the commits newest first, keeping a list of lanes where each lane waits for one commit hash. A commit takes the leftmost lane waiting for it, or the first free slot. Its first parent continues in the same lane and color; every other parent takes a free slot and a new color. When a first parent is already awaited by a lane further right, the commit's lane keeps going straight and the other lane bends into it, so the leftmost line never bends. Each row stores its line pieces as `{ x0, y0, x1, y1, color }` in lane and row-fraction units, grouped by color into one stroked path per color.
+
+## Watch out
+
+- Reads must not write under `.git`, or the folder watch wakes itself and reloads forever. That is what the three read flags are for.
+- Under `herdr-app check` (`checking()` is true) it must not run git or wait for commands: `init` returns early.
+- Git's output is split on `\x1f` (fields) and `\x1e` (records), because subjects and messages can contain any printable text.
+- Text draws a tab character as nothing. Diff lines pad each tab to the next 4-column stop first.
+- Only one load runs at a time. A request that arrives during a load sets a flag and the load runs once more when it ends.
+- A row's graph cell is as wide as the widest row currently on screen, so every row's text starts at the same x and no lane is clipped. The width is recomputed per visible range.
+- Results that arrive late are dropped: every async step checks that the selected commit (and file) is still the one it was started for.
+- A `git-graph.goto` request older than 15 seconds is ignored, because shared state outlives a restart.
+- Limits: a diff shows its first 3000 lines, and lines longer than 2000 characters are cut; a commit lists at most 1000 files; renames show as a delete and an add (`--no-renames`).
+- The find box searches only the loaded commits, not the whole history.
+- It assumes `git` is on the PATH of the machine the space is on. Checkout fails with git's own message when uncommitted changes are in the way; the message shows in the header.
+- If the folder is renamed, the `mods/git-graph` icon path in `main.js` must change with it.
+
+## Done when
+
+- `herdr-app check mods/git-graph` passes.
+- The command palette lists "Git Graph" and it opens a tab named "git graph".
+- In a space whose terminal is inside a repo, the header shows the repo's name and current branch, and the rows match `git log --all --date-order`.
+- A repo with a merge shows two lanes joining at the merge commit; the leftmost line has no bend.
+- Editing a file in the repo adds "Uncommitted changes (1)" as the first row within about two seconds, without pressing Refresh.
+- Clicking a commit opens the details with its files and the first file's diff; clicking it again closes them.
+- Typing in the find box dims the rows that don't match and shows "N found"; `enter` moves to the next match.
+- "New branch here" with a name adds that branch's badge to the selected commit, and the header says "Created branch <name>".
+- Checkout on a remote branch whose local branch is behind shows the pull question; "Pull and switch" ends with the local branch on the remote's commit.
+- In a space with no repo, the block says "No git repository in this space".

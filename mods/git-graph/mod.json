@@ -1,0 +1,7 @@
+{
+  "place": "none",
+  "focusable": true,
+  "palette": [
+    { "title": "Git Graph", "command": "tab.new", "args": { "name": "git graph", "mod": "git-graph" }, "words": "git log history commits branches" }
+  ]
+}
