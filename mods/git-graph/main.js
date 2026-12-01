@@ -15,8 +15,10 @@ import { spaces, panes, focused, props, exec, run, watchFolder, theme, settings,
 
 // Reads write nothing under .git, so the folder watch never wakes itself.
 const READ = ["--no-optional-locks", "-c", "core.fsmonitor=false", "-c", "diff.autoRefreshIndex=false"];
-const PAGE = 300, ROW = 30, LANE = 14, PAD = 10;
-const LINE = 1.5, DOT = 10; // the graph's line thickness and commit dot size
+const PAGE = 300, ROW = 24, LANE = 14, PAD = 10;
+const LINE = 2, DOT = 7, GAP = 2; // the graph's line thickness, commit dot size, and the clear ring that keeps lines off a dot
+const COLS = 24, GRAPH_MIN = 48, GRAPH_LANES = 10; // the column titles' height, the graph column's least width, and how many lanes it holds before rows widen it
+const W_HASH = 62, W_AUTHOR = 120, W_DATE = 116; // the fixed columns
 const WORKTREE = "WORKTREE";
 const INFO_W = 420, SLOT = 26; // the commit details column, and one icon button's square
 const GRIP = 5, HEADER = 42, SPLIT = 0.48; // a draggable boundary's thickness, the header's height, the details' share of the rest
@@ -469,10 +471,13 @@ export default class GitGraph extends View {
 
   palette(t) { return [t.ansi4, t.ansi2, t.ansi3, t.ansi5, t.ansi6, t.ansi1, t.ansi12, t.ansi10, t.ansi11, t.ansi13, t.ansi14, t.ansi9]; }
 
-  // As wide as the widest row on screen (`lanes`), so no row's lanes are clipped
-  // and every row's text starts at the same place.
-  graph(c, t, colors, lanes) {
-    const width = Math.max(lanes, c.lanes) * LANE + PAD;
+  // The graph column's width for that many lanes.
+  graphWidth(lanes) { return Math.max(GRAPH_MIN, lanes * LANE + PAD); }
+
+  // As wide as the graph column, or as the widest row on screen (`lanes`) when that has more
+  // lanes, so no row's lanes are clipped and every row's text starts at the same place.
+  graph(c, t, colors, lanes, selected) {
+    const width = this.graphWidth(Math.max(lanes, c.lanes));
     const x = (lane) => PAD + lane * LANE, paint = (color) => color < 0 ? t.dim : colors[color % colors.length];
     const groups = new Map();
     for (const seg of c.segs) {
@@ -486,21 +491,25 @@ export default class GitGraph extends View {
       for (const s of segs) {
         const x0 = x(s.x0), x1 = x(s.x1), y0 = s.y0 * ROW, y1 = s.y1 * ROW;
         path = path.move_to(x0, y0);
-        path = x0 === x1 ? path.line_to(x1, y1) : path.cubic_bezier_to(x1, y1, x0, y0 + (y1 - y0) * 0.75, x1, y0 + (y1 - y0) * 0.25);
+        path = path.line_to(x1, y1); // a lane change slants across its half of the row, then the lane goes straight
       }
       cell = cell.child(window.paint_path(path.build(), color).absolute().top(0).left(0).size_full());
     }
     const hollow = c.hash === WORKTREE || c.hash === this.head, color = paint(c.color);
-    return cell.child(div().absolute().left(x(c.col) - DOT / 2).top(ROW / 2 - DOT / 2).w(DOT).h(DOT).rounded(DOT / 2)
-      .bg(hollow ? t.background : color).border(hollow ? 1.5 : 0).border_color(color));
+    const dot = selected ? DOT + 4 : DOT; // the selected commit's dot is larger
+    const ring = dot + 2 * GAP; // background-colored, drawn over the lines, so they stop short of the dot
+    return cell.child(div().absolute().left(x(c.col) - ring / 2).top(ROW / 2 - ring / 2).w(ring).h(ring).rounded(ring / 2).bg(t.background)
+      .flex().items_center().justify_center()
+      .child(div().w(dot).h(dot).flex_none().rounded(dot / 2).bg(hollow ? t.background : color).border(hollow ? 1.5 : 0).border_color(color)));
   }
 
   badge(ref, t, color) {
     const tint = ref.kind === "tag" ? t.ansi3 : ref.kind === "remote" ? t.muted : color;
-    return div().flex_none().max_w(220).truncate().px(6).h(18).flex().items_center().rounded(4).text_size(11)
-      .border_1().border_color(tint).bg(ref.head ? tint : tint + "22").text_color(ref.head ? t.background : t.foreground)
+    // An outline only; the checked-out branch alone is filled.
+    return div().flex_none().max_w(220).truncate().px(5).h(16).flex().items_center().rounded(4).text_size(10)
+      .border_1().border_color(tint).when(ref.head, (e) => e.bg(tint)).text_color(ref.head ? t.background : t.foreground)
       .when(ref.head && ref.kind !== "head", (e) => e.font_semibold())
-      .child(ref.kind === "tag" ? `🏷 ${ref.name}` : ref.name);
+      .child(ref.name);
   }
 
   row(c, t, colors, narrow, lanes) {
@@ -509,13 +518,23 @@ export default class GitGraph extends View {
     return h_flex().id(`commit-${c.hash}`).w_full().h(ROW).flex_none().items_center().gap(8).pr(12).cursor_pointer()
       .border_l(3).border_color(MARK + (selected ? "" : "00")) // every row keeps the bar's width, so text never shifts
       .when(selected, (e) => e.bg(MARK + "40")).when(!this.matches(c), (e) => e.opacity(0.3)).hover((s) => s.bg(t.hover))
-      .child(this.graph(c, t, colors, lanes))
+      .child(this.graph(c, t, colors, lanes, selected))
+      .when(!narrow, (e) => e.child(div().w(W_HASH).flex_none().text_size(11).text_color(t.muted).font_family(settings().font_family ?? "JetBrains Mono").child(working ? "" : c.hash.slice(0, 7))))
       .child(h_flex().flex_1().min_w(0).gap(6).items_center()
         .children(c.refs.map((ref) => this.badge(ref, t, color)))
         .child(div().flex_1().min_w(0).truncate().when(working, (e) => e.text_color(t.muted)).child(c.subject)))
-      .when(!narrow, (e) => e.child(div().w(120).flex_none().truncate().text_color(t.muted).child(c.author)))
-      .child(div().w(112).flex_none().text_size(11).text_color(t.dim).child(working ? "" : when(c.at)))
-      .when(!narrow, (e) => e.child(div().w(58).flex_none().text_size(11).text_color(t.dim).font_family(settings().font_family ?? "JetBrains Mono").child(working ? "" : c.hash.slice(0, 7))));
+      .when(!narrow, (e) => e.child(div().w(W_AUTHOR).flex_none().truncate().text_color(t.muted).child(c.author)))
+      .child(div().w(W_DATE).flex_none().text_size(12).text_color(t.muted).child(working ? "" : when(c.at)));
+  }
+
+  // The column titles above the list. Each sits over its column: the same widths, gap and edges as a row.
+  columns(t, narrow, lanes) {
+    return h_flex().w_full().h(COLS).flex_none().items_center().gap(8).pl(3).pr(12).border_b(1).border_color(t.border).text_size(11).text_color(t.dim)
+      .child(div().w(this.graphWidth(lanes)).flex_none().pl(PAD - DOT / 2).child("Graph"))
+      .when(!narrow, (e) => e.child(div().w(W_HASH).flex_none().child("Commit")))
+      .child(div().flex_1().min_w(0).child("Description"))
+      .when(!narrow, (e) => e.child(div().w(W_AUTHOR).flex_none().child("Author")))
+      .child(div().w(W_DATE).flex_none().child("Date"));
   }
 
   button(id, label, t, action) {
@@ -640,7 +659,10 @@ export default class GitGraph extends View {
     const width = (this.size?.width ?? 900) / zoom, height = (this.size?.height ?? 600) / zoom, narrow = width < 620;
     // The two boundaries start where they always were and stay where they are dragged to: the
     // details keep their share of the height, the commit details column its width.
-    const body = height - HEADER;
+    const body = height - HEADER - COLS;
+    // The graph column is as wide as the history's widest row, up to GRAPH_LANES lanes; only rows
+    // with more lanes on screen push their text further right than the titles.
+    const graphLanes = Math.min(this.widest, GRAPH_LANES);
     const detailHeight = this.sel ? Math.max(180, Math.min(Math.round(body * (this.split ?? SPLIT)), body - 3 * ROW)) : 0;
     const listHeight = Math.max(60, body - detailHeight);
     const infoW = this.infoW === undefined ? INFO_W : Math.max(INFO_MIN, Math.min(this.infoW, width - GRIP - DIFF_MIN));
@@ -679,12 +701,13 @@ export default class GitGraph extends View {
         .child(this.button("gg-terminal", this.opening ? "Opening…" : "Terminal", t, (_e, cx) => this.terminal(cx)))
         .child(this.button("gg-fetch", this.busy ? "Working…" : "Fetch", t, (_e, cx) => this.act(["fetch", "--all"], cx, "Fetched")))
         .child(this.button("gg-refresh", this.loading ? "Loading…" : "Refresh", t, (_e, cx) => { this.where = this.locate(); this.whereKey = JSON.stringify(this.where); this.watching = null; this.load(cx); cx.notify(); })))
+      .child(this.columns(t, narrow, graphLanes))
       .child(v_flex().h(listHeight).w_full().flex_none().relative()
         .when(count > 0, (e) => e
           .child(v_virtual_list("gg-rows", count, ROW, (i) => i < this.rows.length ? this.rows[i].hash : "more",
             (range) => {
               const out = [];
-              let lanes = 1;
+              let lanes = graphLanes;
               for (let i = range.start; i < range.end && i < this.rows.length; i++) lanes = Math.max(lanes, this.rows[i].lanes);
               for (let i = range.start; i < range.end; i++) {
                 if (i < this.rows.length) out.push(this.row(this.rows[i], t, colors, narrow, lanes));
