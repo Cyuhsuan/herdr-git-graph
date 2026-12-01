@@ -70,3 +70,7 @@ const graphButton = () => {
 ## 維護
 
 直接改 `mods/git-graph/`，複製到設定目錄後跑 `herdr-app check`。行為或外觀有變就一併更新 `RECIPE.md` 與 `preview.png`。
+
+## 授權
+
+程式碼以 MIT 授權釋出，見 `LICENSE`。`mods/git-graph/` 裡的 `check.svg`、`copy.svg`、`checkout.svg`、`branch-plus.svg`、`tag-plus.svg` 取自 Lucide，授權聲明在 `mods/git-graph/LICENSE-Lucide.txt`；`graph.svg` 是自己畫的。

@@ -46,7 +46,7 @@ One mod, `mods/git-graph/`, with no layout of its own:
 
 - `mod.json`: `"place": "none"`, `"focusable": true`, and one palette entry, "Git Graph", that runs `tab.new { name: "git graph", mod: "git-graph" }`.
 - `main.js`: one `View` class.
-- Six stroke icons, 24×24 view box, `currentColor`, in the Lucide style: `graph.svg` (for a button that opens the graph), `copy.svg`, `check.svg`, `checkout.svg`, `branch-plus.svg`, `tag-plus.svg`. The code loads them from `mods/git-graph/`.
+- Six stroke icons, 24×24 view box, `currentColor`: `graph.svg` (for a button that opens the graph), `copy.svg`, `check.svg`, `checkout.svg`, `branch-plus.svg`, `tag-plus.svg`. The code loads them from `mods/git-graph/`. All but `graph.svg` come from Lucide; `LICENSE-Lucide.txt` beside them carries its notice.
 
 Open it with `tab.new { mod: "git-graph" }` or `pane.split { direction, mod: "git-graph", props: { folder } }`. Props: `folder` (a path) and `space` (a space id), both optional.
 
