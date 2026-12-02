@@ -6,30 +6,38 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 A single mod, `git-graph`, for Herdr App (the `herdr-app` app, not the old `herdr` TUI). It draws a repo's history as branch lanes, with commit info, changed files and diffs. The repo follows the Herdr community layout so it can be listed at herdr.dev/mods.
 
-- `mods/git-graph/` — the mod itself: `mod.json` (manifest, palette entry), `main.js` (one `View` class, all logic), and stroke SVG icons.
+- `mods/git-graph/` — the mod itself: `mod.json` (manifest, palette entry), `main.js` (one `View` class: the UI, running git, state), `git.js` (what to ask git and how to read its output; imports nothing), and stroke SVG icons.
+- `test/git.test.js` — tests of `git.js`, kept outside the mod folder so `cp -R` does not install them.
 - `RECIPE.md` — the full spec: layout in pixels, behavior, every git command used, lane algorithm, pitfalls, and "Done when" acceptance checks. **Read it before changing behavior or look; it is the source of truth.**
 - `README.md` / `README.zh-TW.md` — user docs in English and Traditional Chinese; keep both in sync.
 
 ## Commands
 
-There is no build, package manager, linter or test suite. The only check is Herdr's own:
+There is no build, package manager or linter. `git.js` has tests, run from the repo root with Node's built-in runner (no `package.json`, no dependencies; pass no argument or a file path, not a folder):
+
+```sh
+node --test
+```
+
+The other check is Herdr's own:
 
 ```sh
 cp -R mods/git-graph ~/.config/herdr-app/mods/git-graph   # back up an existing copy first, never overwrite blindly
 herdr-app check ~/.config/herdr-app/mods/git-graph
 ```
 
-`herdr-app check mods/git-graph` also works on the repo copy. Behavior is verified by hand in the app against RECIPE.md's "Done when" list.
+`herdr-app check mods/git-graph` also works on the repo copy. Everything outside `git.js` is verified by hand in the app against RECIPE.md's "Done when" list.
 
 Herdr writes `gpui-kit.d.ts` and `jsconfig.json` into a mod folder when loading it; they are gitignored and must not be committed.
 
-## Architecture (main.js)
+## Architecture (main.js and git.js)
 
-- Imports come only from Herdr's runtime modules: `gpui-kit`, `gpui-base`, `herdr`. The UI is built with GPUI-style builder chains (`h_flex().h(26).px(8)...`), colors only from `theme()`.
+- `git.js` holds the arguments of every git command whose output is parsed (without `READ`), the parsing of that output, the limits (1000 files per commit, 3000 diff lines, 2000 characters per diff line, 100 Candidate repos, one extra commit per page), the SCAN script and `arrange()` (lane arrangement). It only takes stdout strings and returns data for the state, and it imports nothing — not Herdr's runtime and not `node:*` (`herdr-app check` rejects those) — so Node can load it for the tests; `main.js` imports it as `./git.js` (Node needs the extension). `main.js` prefixes `READ`, runs `exec`, decides whether git failed and keeps the state. It passes `""` when `git log` did not run, or `git status` or the SCAN failed; a failed `show -s` (Commit info) throws instead. The name-status, numstat and diff outputs are passed as they are, without a check.
+- Imports of `main.js` come only from Herdr's runtime modules: `gpui-kit`, `gpui-base`, `herdr`, plus `./git.js`. The UI is built with GPUI-style builder chains (`h_flex().h(26).px(8)...`), colors only from `theme()`.
 - All repo access goes through `exec("git", ...)` with `{ cwd, on }` (the one exception is the Candidate repos scan, a POSIX `sh` script run through `exec("sh", ...)`) so it works for spaces on remote machines. Every read is prefixed with `READ` (`--no-optional-locks`, fsmonitor/autoRefreshIndex off) — reads must never write under `.git`, or `watchFolder` triggers itself and reloads forever.
 - Two places, one `View`: a Tab (`tab.new` / `pane.split`) or the Side panel (the app's right column). The Side panel copy is told apart only by `props.side` from the user's own layout block; the mod never edits a layout (`layout.set`, ADR 0001) and cannot infer its place from the layout tree or `panes()`. The Side panel copy follows the active space and keeps the hand-picked repo and selected commit per space in memory; the Tab copy uses `props.space`. The switch button moves between the two with a hand-over through shared state (below) and always closes its own pane last; a Tab that is all its space has stays put.
 - Side panel pause: when the right column is folded away or `panel-body` shows another child, the copy is hidden. File changes only set a pending flag (no git runs), `git-graph.goto` is dropped, and one reload runs when it is shown again.
-- Flow: `space()`/`locate()` pick the repo (props.folder, else the space's terminals' folders, else the space folder; a folder ignored by an outer repo doesn't count) → `load()` runs `git log` with `\x1f`/`\x1e` separators and paging (300 + 1) → `arrange()` assigns lanes (named so because `layout` is Herdr's export, the layout tree) and per-row line pieces → `render()` draws a virtual list plus Details (`details()`: Commit info and the diff, side by side or stacked under 620px wide), with draggable `grip()` boundaries.
+- Flow: `space()`/`locate()` pick the repo (props.folder, else the space's terminals' folders, else the space folder; a folder ignored by an outer repo doesn't count) → `load()` takes the arguments of `git log` (paging, 300 + 1) and `git status` from `git.js`, runs them and hands both outputs to `history()`, which splits the log on `\x1f`/`\x1e` and calls `arrange()` to assign lanes (named so because `layout` is Herdr's export, the layout tree) and per-row line pieces → `render()` draws a virtual list plus Details (`details()`: Commit info and the diff, side by side or stacked under 620px wide), with draggable `grip()` boundaries.
 - Concurrency rules: only one `load` at a time (a request during a load sets a rerun flag); every async step re-checks that the selected commit/file is still current and drops late results.
 - `init` must return early when `checking()` is true (no git, no waiting during `herdr-app check`).
 - Writes (`act()`): only `fetch --all`, `switch`, `pull --ff-only`, `branch`, `tag`. Nothing that deletes or rewrites history — keep it that way. The Terminal button splits a separate terminal pane via `run("pane.split", ...)`; a mod can't embed a terminal in its own block.

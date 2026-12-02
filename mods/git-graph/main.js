@@ -13,6 +13,10 @@
 import { View, div, svg, PathBuilder } from "gpui-kit";
 import { v_flex, h_flex, InputState, Input, Scrollbar, v_virtual_list, VirtualListScrollHandle, Select, Popup } from "gpui-base";
 import { spaces, panes, focused, props, exec, run, watchFolder, theme, settings, checking, nextCommand, shared, setShared, layout, window as appWindow } from "herdr";
+import {
+  WORKTREE, SCAN, SCAN_MAX, candidateRepos, history, logArgs, statusArgs, metaArgs, filesArgs, numstatArgs,
+  uncommittedNumstatArgs, commitInfo, uncommittedInfo, diffArgs, diffRows,
+} from "./git.js";
 
 // Reads write nothing under .git, so the folder watch never wakes itself.
 const READ = ["--no-optional-locks", "-c", "core.fsmonitor=false", "-c", "diff.autoRefreshIndex=false"];
@@ -20,7 +24,6 @@ const PAGE = 300, ROW = 24, LANE = 14, PAD = 10;
 const LINE = 2, DOT = 7, GAP = 2; // the graph's line thickness, commit dot size, and the clear ring that keeps lines off a dot
 const COLS = 24, GRAPH_MIN = 48, GRAPH_LANES = 10; // the column titles' height, the graph column's least width, and how many lanes it holds before rows widen it
 const W_HASH = 62, W_AUTHOR = 120, W_DATE = 116; // the fixed columns
-const WORKTREE = "WORKTREE";
 const INFO_W = 420, SLOT = 26; // the Commit info column, and one icon button's square
 const GRIP = 5, HEADER = 42, SPLIT = 0.48; // a draggable boundary's thickness, the header's height, the details' share of the rest
 const INFO_MIN = 240, DIFF_MIN = 240; // how narrow dragging may make the Commit info column, and the diff beside it
@@ -36,103 +39,10 @@ const GOTO = "git-graph.goto", GOTO_LIMIT = 4800, GOTO_TTL = 15000; // the reque
 const PLACE = "git-graph.place";
 // The Default repo of each space, kept in Herdr's shared state: { [spaceId]: <the repo's root folder> }.
 const DEFAULTS = "git-graph.defaults";
-const US = "\x1f", RS = "\x1e";
-// Candidate repos: how deep and how many the scan looks, and how long it waits (it counts 0.1s ticks).
-const SCAN_DEPTH = 5, SCAN_MAX = 100, SCAN_TICKS = 100;
-// Runs where the space is. Prints "#BASE<the folder's real path>", every folder under it that holds a
-// `.git` (a folder or a file) as `./<repo>/.git`, and "#LIMIT" when it stopped waiting or found more than
-// SCAN_MAX. It skips hidden folders and node_modules, goes into repos (submodules, ignored sub-repos) and
-// writes nothing under .git.
-const SCAN = [
-  'cd "$1" 2>/dev/null || exit 1',
-  'b=$(pwd -P)',
-  'echo "#BASE$b"',
-  't=$(mktemp) || exit 1',
-  // Runs from inside the folder, so no pattern has to match its name. Each hit is written at once (-exec
-  // printf, not -print), so a find that is killed on the way has still left what it found in the file.
-  `find . -maxdepth ${SCAN_DEPTH + 1} \\( \\( -name node_modules -o -name '.*' \\) ! -name .git ! -path . -type d -prune \\) -o -name .git -exec printf '%s\\n' {} \\; -prune > "$t" 2>/dev/null &`,
-  'p=$!; n=0',
-  `while kill -0 $p 2>/dev/null && [ $n -lt ${SCAN_TICKS} ] && [ "$(wc -l < "$t" | tr -d ' ')" -le ${SCAN_MAX} ]; do sleep 0.1; n=$((n+1)); done`,
-  'if kill -0 $p 2>/dev/null; then kill $p 2>/dev/null; echo "#LIMIT"; fi',
-  `head -n ${SCAN_MAX + 1} "$t"`,
-  'rm -f "$t"',
-].join("\n");
-
 const pad2 = (n) => String(n).padStart(2, "0");
 function when(seconds) {
   const d = new Date(seconds * 1000);
   return `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())} ${pad2(d.getHours())}:${pad2(d.getMinutes())}`;
-}
-
-// "HEAD -> refs/heads/main, tag: refs/tags/v1, refs/remotes/origin/main"
-function parseRefs(text) {
-  const refs = [];
-  for (let part of text.split(", ").filter(Boolean)) {
-    let head = false;
-    if (part.startsWith("HEAD -> ")) { head = true; part = part.slice(8); }
-    if (part === "HEAD") refs.push({ kind: "head", name: "HEAD", head: true });
-    else if (part.startsWith("tag: refs/tags/")) refs.push({ kind: "tag", name: part.slice(15) });
-    else if (part.startsWith("refs/heads/")) refs.push({ kind: "branch", name: part.slice(11), head });
-    else if (part.startsWith("refs/remotes/")) { if (!part.endsWith("/HEAD")) refs.push({ kind: "remote", name: part.slice(13) }); }
-  }
-  return refs;
-}
-
-// Gives every commit a lane and the line pieces its row draws. Lanes keep their
-// slot from row to row, so a line only bends where a branch starts or ends.
-// The newest commit takes the leftmost lane and its first-parent line stays there.
-function arrange(commits) {
-  const lanes = []; // slot -> { hash: the commit this lane leads to, color }
-  let colors = 0, widest = 1;
-  const free = () => { const i = lanes.indexOf(null); return i < 0 ? lanes.length : i; };
-  for (const c of commits) {
-    const segs = [], incoming = [];
-    lanes.forEach((lane, j) => { if (lane?.hash === c.hash) incoming.push(j); });
-    const col = incoming.length ? incoming[0] : free();
-    const working = c.hash === WORKTREE;
-    const color = incoming.length ? lanes[col].color : working ? -1 : colors++;
-    lanes.forEach((lane, j) => {
-      if (!lane) return;
-      if (lane.hash === c.hash) segs.push({ x0: j, y0: 0, x1: col, y1: 0.5, color: lane.color });
-      else segs.push({ x0: j, y0: 0, x1: j, y1: 1, color: lane.color });
-    });
-    for (const j of incoming) lanes[j] = null;
-    if (col >= lanes.length) lanes.push(null);
-    c.parents.forEach((parent, n) => {
-      const known = lanes.findIndex((lane) => lane?.hash === parent);
-      // A first parent already waited for further right: this lane keeps going straight to it and
-      // the other one bends in there, so the leftmost line (the newest commit's) never bends.
-      if (known >= 0 && !(n === 0 && col < known)) { segs.push({ x0: col, y0: 0.5, x1: known, y1: 1, color: lanes[known].color }); return; }
-      const slot = n === 0 ? col : free();
-      const laneColor = n === 0 && !working ? color : colors++;
-      lanes[slot] = { hash: parent, color: laneColor };
-      segs.push({ x0: col, y0: 0.5, x1: slot, y1: 1, color: working ? -1 : laneColor });
-    });
-    while (lanes.length && lanes[lanes.length - 1] === null) lanes.pop();
-    widest = Math.max(widest, lanes.length, col + 1);
-    c.col = col; c.color = color; c.segs = segs;
-    c.lanes = Math.max(col, ...segs.map((seg) => Math.max(seg.x0, seg.x1))) + 1; // how far right this row draws
-  }
-  return widest;
-}
-
-// Text draws a tab as nothing: pad each to the next 4-column stop.
-const untab = (text) => text.replace(/[^\t]*\t/g, (s) => s.slice(0, -1).padEnd((s.length - 1) - (s.length - 1) % 4 + 4));
-
-function diffRows(text) {
-  const all = text.replace(/\n$/, "").split("\n"), first = all.findIndex((l) => l.startsWith("@@"));
-  if (first < 0) return [{ kind: "", text: text.includes("Binary files") ? "Binary file · no text diff" : "No text diff available" }];
-  let old = 0, next = 0;
-  return all.slice(first, first + 3000).map((raw) => {
-    const line = raw.length > 2000 ? raw.slice(0, 2000) + "… (line truncated)" : raw;
-    const match = /^@@ -(\d+)(?:,\d+)? \+(\d+)/.exec(line);
-    if (match) { old = +match[1]; next = +match[2]; return { kind: "@", text: line }; }
-    const kind = line[0];
-    if (kind === "-") return { kind, number: old++, text: untab(line.slice(1)) || " " };
-    if (kind === "+") return { kind, number: next++, text: untab(line.slice(1)) || " " };
-    if (kind === " ") { old++; return { kind, number: next++, text: untab(line.slice(1)) || " " }; }
-    return { kind: "", text: line };
-  });
 }
 
 // The node with this id in Herdr's layout tree.
@@ -291,27 +201,14 @@ export default class GitGraph extends View {
     const where = this.locate(), { base, on } = where;
     cx.spawn(async (cx) => {
       try {
-        const found = [];
-        let capped = false, real = base;
+        let out = "";
         if (base) {
           const r = await exec("sh", ["-c", SCAN, "sh", base], { on, timeout: 30000 }).catch(() => null);
-          if (r?.code === 0) {
-            for (const line of r.stdout.split("\n")) {
-              if (line.startsWith("#BASE")) real = line.slice(5);
-              else if (line === "#LIMIT") capped = true;
-              else if (line.startsWith("./") && line.endsWith("/.git")) found.push(line.slice(1, -5));
-            }
-          }
+          if (r?.code === 0) out = r.stdout;
         }
-        // The scan's paths start at the folder. The repo above is added before the list is cut, so the menu never passes SCAN_MAX.
-        const top = (real ?? "").replace(/\/$/, "");
-        const down = found.map((rel) => top + rel || "/");
         const above = await this.repoAbove(where.folders, on);
-        const extra = above && !down.includes(above) ? 1 : 0;
-        if (down.length > SCAN_MAX - extra) { down.length = SCAN_MAX - extra; capped = true; }
-        if (extra) down.push(above);
-        this.repos = [...new Set(down)].sort((a, b) => a.localeCompare(b));
-        this.capped = capped; this.realBase = real;
+        const { repos, capped, real } = candidateRepos(out, base, above);
+        this.repos = repos; this.capped = capped; this.realBase = real;
       } finally {
         this.scanning = false; this.scanEnd();
         if (this.scanAgain) { this.scanAgain = false; this.scan(cx); }
@@ -395,28 +292,21 @@ export default class GitGraph extends View {
         if (moved()) return;
         this.head = head.code === 0 ? head.stdout.trim() : null;
         this.branch = branch.code === 0 ? branch.stdout.trim() : null;
-        const commits = [];
+        let logStdout = "";
         if (this.head) {
-          const log = await git(["log", "HEAD", "--branches", "--tags", "--remotes", "--date-order", "--decorate=full",
-            "-n", String(this.limit + 1), `--format=%H%x1f%P%x1f%an%x1f%at%x1f%D%x1f%s%x1e`]);
+          const log = await git(logArgs(this.limit));
           if (moved()) return;
           if (log.code !== 0) throw new Error(log.stderr.trim());
-          for (const record of log.stdout.split(RS)) {
-            const [hash, parents, author, at, refs, subject] = record.replace(/^\n/, "").split(US);
-            if (!subject && subject !== "") continue;
-            commits.push({ hash, parents: parents ? parents.split(" ") : [], author, at: Number(at), refs: parseRefs(refs), subject });
-          }
+          logStdout = log.stdout;
         }
-        this.more = commits.length > this.limit;
-        if (this.more) commits.length = this.limit;
-        const status = await git(["status", "--porcelain=v1", "-z", "--no-renames", "--untracked-files=all"]);
+        const status = await git(statusArgs());
         if (moved()) return;
-        const changed = status.code === 0 ? status.stdout.split("\0").filter(Boolean) : [];
+        const { rows, more, changed, widest } = history(logStdout, status.code === 0 ? status.stdout : "", this.head, this.limit);
+        this.more = more;
         this.changed = changed;
-        if (changed.length) commits.unshift({ hash: WORKTREE, parents: this.head ? [this.head] : [], author: "", at: 0, refs: [], subject: `Uncommitted changes (${changed.length})` });
-        for (const c of commits) c.find = `${c.subject}\n${c.author}\n${c.hash}\n${c.refs.map((r) => r.name).join("\n")}`.toLowerCase();
-        this.widest = arrange(commits);
-        this.rows = commits; this.index = new Map(commits.map((c, i) => [c.hash, i])); this.error = null;
+        for (const c of rows) c.find = `${c.subject}\n${c.author}\n${c.hash}\n${c.refs.map((r) => r.name).join("\n")}`.toLowerCase();
+        this.widest = widest;
+        this.rows = rows; this.index = new Map(rows.map((c, i) => [c.hash, i])); this.error = null;
         this.reveal(cx);
         if (this.sel && !this.index.has(this.sel)) this.close();
         else if (this.sel === WORKTREE) this.select(WORKTREE, cx, true);
@@ -557,35 +447,14 @@ export default class GitGraph extends View {
       try {
         let detail;
         if (hash === WORKTREE) {
-          const stats = {};
-          if (this.head) {
-            const r = await git(["diff", "HEAD", "--numstat", "-z", "--no-renames"]);
-            for (const entry of r.stdout.split("\0")) {
-              const [a, d, ...parts] = entry.split("\t");
-              if (parts.length) stats[parts.join("\t")] = { add: Number(a) || 0, del: Number(d) || 0 };
-            }
-          }
-          const files = (this.changed ?? []).slice(0, 1000).map((entry) => {
-            const xy = entry.slice(0, 2), path = entry.slice(3), fresh = xy === "??";
-            const status = xy.includes("U") ? "U" : xy.includes("D") ? "D" : fresh || xy.includes("A") ? "A" : "M";
-            return { path, status, fresh, ...(stats[path] ?? { add: 0, del: 0 }) };
-          });
-          detail = { hash, message: ["Uncommitted changes"], files };
+          const nums = this.head ? await git(uncommittedNumstatArgs()) : null;
+          detail = uncommittedInfo(this.changed ?? [], nums?.stdout ?? "");
         } else {
-          const base = ["--root", "-r", "-m", "--first-parent", "--no-commit-id", "--no-renames", "-z"];
-          const meta = await git(["show", "-s", `--format=%an%x1f%ae%x1f%at%x1f%cn%x1f%ct%x1f%B`, hash]);
-          const names = await git(["diff-tree", ...base, "--name-status", hash]);
-          const nums = await git(["diff-tree", ...base, "--numstat", hash]);
+          const meta = await git(metaArgs(hash));
+          const names = await git(filesArgs(hash));
+          const nums = await git(numstatArgs(hash));
           if (meta.code !== 0) throw new Error(meta.stderr.trim());
-          const [author, email, at, committer, committed, body] = meta.stdout.split(US);
-          const stats = {};
-          for (const entry of nums.stdout.split("\0")) {
-            const [a, d, ...parts] = entry.split("\t");
-            if (parts.length) stats[parts.join("\t")] = { add: Number(a) || 0, del: Number(d) || 0 };
-          }
-          const files = [], parts = names.stdout.split("\0");
-          for (let i = 0; i + 1 < parts.length && files.length < 1000; i += 2) files.push({ path: parts[i + 1], status: parts[i][0], ...(stats[parts[i + 1]] ?? { add: 0, del: 0 }) });
-          detail = { hash, author, email, at: Number(at), committer, committed: Number(committed), message: (body ?? "").replace(/\s+$/, "").split("\n"), files };
+          detail = commitInfo(hash, meta.stdout, names.stdout, nums.stdout);
         }
         if (this.sel !== hash) return;
         this.detail = detail;
@@ -599,13 +468,9 @@ export default class GitGraph extends View {
   }
 
   async openFile(file, hash) {
-    const root = this.root, on = this.where.on, plain = ["--no-color", "--no-ext-diff", "--no-textconv"];
-    let args;
-    if (hash !== WORKTREE) args = ["show", "-m", "--first-parent", "--format=", ...plain, "--no-renames", hash, "--", file.path];
-    else if (file.fresh || !this.head) args = ["diff", ...plain, "--no-index", "--", "/dev/null", file.path];
-    else args = ["diff", "HEAD", ...plain, "--", file.path];
+    const root = this.root, on = this.where.on;
     this.file = file.path;
-    const r = await exec("git", [...READ, ...args], { cwd: root, on });
+    const r = await exec("git", [...READ, ...diffArgs(hash, file, this.head)], { cwd: root, on });
     if (this.sel !== hash || this.file !== file.path) return;
     this.diff = diffRows(r.stdout);
     this.longest = Math.max(0, ...this.diff.map((row) => row.text.length));

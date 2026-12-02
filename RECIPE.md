@@ -102,6 +102,7 @@ One mod, `mods/git-graph/`, with no layout of its own:
 
 - `mod.json`: `"place": "none"`, `"focusable": true`, and one palette entry, "Git Graph", that runs `tab.new { name: "git graph", mod: "git-graph" }`.
 - `main.js`: one `View` class.
+- `git.js`: the arguments of the git commands whose output is parsed, the parsing of that output, the limits, the scan script and the lane arrangement. It imports nothing, so it also loads in Node.
 - Twelve stroke icons, 24×24 view box, `currentColor`: `graph.svg` (for a button that opens the graph), `copy.svg`, `check.svg`, `checkout.svg`, `branch-plus.svg`, `tag-plus.svg`, `terminal.svg`, `download.svg` (Fetch), `refresh.svg`, `star.svg` (Set default) for the narrow header, and `panel-right.svg`, `panel-right-close.svg` for the switch button. The code loads them from `mods/git-graph/`. `check`, `copy`, `checkout` (Lucide's `log-in`), `branch-plus` (`git-branch-plus`), `terminal`, `download`, `refresh` (`refresh-cw`), `star`, `panel-right` and `panel-right-close` are Lucide's shapes, `tag-plus` is adapted from Lucide's `tag-plus` with the plus moved to the top right, and `graph.svg` is original; `LICENSE-Lucide.txt` beside them carries its notice.
 
 Open it with `tab.new { mod: "git-graph" }` or `pane.split { direction, mod: "git-graph", props: { folder } }`. Props: `folder` (a path), `space` (a space id) and `side` (`true` in the layout block of the Side panel copy), all optional.
@@ -156,6 +157,7 @@ Lane layout: walk the commits newest first, keeping a list of lanes where each l
 - Once a repo is picked, `whereKey` ignores the terminals (only the machine counts), so a terminal moving to another repo neither reloads nor moves the graph.
 - File changes must not scan: a scan walks up to 5 levels of the space's folder, which for a big folder (a home directory) is the expensive part. Only open, a changed space folder, Refresh and `r` scan.
 - If the folder is renamed, the `mods/git-graph` icon path in `main.js` must change with it.
+- `git.js` must not import Herdr's runtime or `node:*` (`herdr-app check` rejects `node:*`, and Node cannot load the runtime modules), and `main.js` imports it as `./git.js`, because Node needs the extension.
 
 ## Done when
 

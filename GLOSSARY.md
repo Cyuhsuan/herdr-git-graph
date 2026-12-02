@@ -35,3 +35,7 @@ _Avoid_: Details pane, details panel
 **Commit info**:
 The part of **Details** that describes the selected commit and lists its changed files, next to the diff.
 _Avoid_: Details, commit details
+
+**Uncommitted changes**:
+The row above the newest commit that stands for what the working tree has changed since HEAD; it is listed like a commit but is not one.
+_Avoid_: Worktree commit, working tree row, fake commit
