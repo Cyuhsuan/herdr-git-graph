@@ -6,12 +6,13 @@
 // is up to the person.
 //
 // Open it as a tab or a pane: `tab.new {mod: "git-graph"}` or
-// `pane.split {direction, mod: "git-graph", props: {folder}}`. Without a
-// folder it shows the repo of its own space's terminals (`props: {space}` names the space).
+// `pane.split {direction, mod: "git-graph", props: {folder}}`. Without a folder it shows the repo
+// picked from its menu, else the space's Default repo, else the repo of its own space's terminals
+// (`props: {space}` names the space).
 
 import { View, div, svg, PathBuilder } from "gpui-kit";
-import { v_flex, h_flex, InputState, Input, Scrollbar, v_virtual_list, VirtualListScrollHandle } from "gpui-base";
-import { spaces, panes, focused, props, exec, run, watchFolder, theme, settings, checking, nextCommand, shared, window as appWindow } from "herdr";
+import { v_flex, h_flex, InputState, Input, Scrollbar, v_virtual_list, VirtualListScrollHandle, Select, Popup } from "gpui-base";
+import { spaces, panes, focused, props, exec, run, watchFolder, theme, settings, checking, nextCommand, shared, setShared, window as appWindow } from "herdr";
 
 // Reads write nothing under .git, so the folder watch never wakes itself.
 const READ = ["--no-optional-locks", "-c", "core.fsmonitor=false", "-c", "diff.autoRefreshIndex=false"];
@@ -27,7 +28,29 @@ const ICONS = "mods/git-graph";
 const MARK = "#ffb86c"; // light orange: the selected row's bar and tint, the same in every theme
 // Another mod asks a space's graph to show a commit: setShared(GOTO, { space, sha, at: Date.now() }).
 const GOTO = "git-graph.goto", GOTO_LIMIT = 4800;
+// The Default repo of each space, kept in Herdr's shared state: { [spaceId]: <the repo's root folder> }.
+const DEFAULTS = "git-graph.defaults";
 const US = "\x1f", RS = "\x1e";
+// Candidate repos: how deep and how many the scan looks, and how long it waits (it counts 0.1s ticks).
+const SCAN_DEPTH = 5, SCAN_MAX = 100, SCAN_TICKS = 100;
+// Runs where the space is. Prints "#BASE<the folder's real path>", every folder under it that holds a
+// `.git` (a folder or a file) as `./<repo>/.git`, and "#LIMIT" when it stopped waiting or found more than
+// SCAN_MAX. It skips hidden folders and node_modules, goes into repos (submodules, ignored sub-repos) and
+// writes nothing under .git.
+const SCAN = [
+  'cd "$1" 2>/dev/null || exit 1',
+  'b=$(pwd -P)',
+  'echo "#BASE$b"',
+  't=$(mktemp) || exit 1',
+  // Runs from inside the folder, so no pattern has to match its name. Each hit is written at once (-exec
+  // printf, not -print), so a find that is killed on the way has still left what it found in the file.
+  `find . -maxdepth ${SCAN_DEPTH + 1} \\( \\( -name node_modules -o -name '.*' \\) ! -name .git ! -path . -type d -prune \\) -o -name .git -exec printf '%s\\n' {} \\; -prune > "$t" 2>/dev/null &`,
+  'p=$!; n=0',
+  `while kill -0 $p 2>/dev/null && [ $n -lt ${SCAN_TICKS} ] && [ "$(wc -l < "$t" | tr -d ' ')" -le ${SCAN_MAX} ]; do sleep 0.1; n=$((n+1)); done`,
+  'if kill -0 $p 2>/dev/null; then kill $p 2>/dev/null; echo "#LIMIT"; fi',
+  `head -n ${SCAN_MAX + 1} "$t"`,
+  'rm -f "$t"',
+].join("\n");
 
 const pad2 = (n) => String(n).padStart(2, "0");
 function when(seconds) {
@@ -121,9 +144,11 @@ export default class GitGraph extends View {
     this.name.on("submit", (_e, cx) => this.create(cx));
     this.name.on("focus", (_e, cx) => { this.typing = true; cx.notify(); });
     this.name.on("blur", (_e, cx) => { this.typing = false; cx.notify(); });
+    this.repos = []; this.capped = false; this.manual = null; this.menu = false;
+    this.menuTrigger = cx.focus_handle(); this.menuFocus = cx.focus_handle();
     if (checking()) return;
-    this.where = this.locate(); this.whereKey = JSON.stringify(this.where);
-    this.load(cx);
+    this.relocate();
+    this.scan(cx); this.load(cx);
     cx.spawn(async (cx) => {
       for (;;) {
         const command = await nextCommand();
@@ -150,13 +175,125 @@ export default class GitGraph extends View {
   // are (in tab order), else the space's own folder. The first one inside a repo wins.
   locate() {
     const space = this.space(), on = space?.machine ?? null, given = props()?.folder;
-    if (given) return { folders: [given], on };
+    const base = space?.folder ?? null;
+    const id = space?.id ?? null;
+    if (given) return { folders: [given], on, base, space: id, given: true };
     const all = panes(), folders = [];
     for (const tab of space?.tabs ?? []) {
       for (const p of all) if (p.tab === tab.id && p.cwd && !folders.includes(p.cwd)) folders.push(p.cwd);
     }
     if (space?.folder && !folders.includes(space.folder)) folders.push(space.folder);
-    return { folders, on };
+    return { folders, on, base, space: id };
+  }
+
+  // What a change in `where` must reload for. With a repo picked by hand the terminals no longer matter.
+  keyOf(where) { return JSON.stringify(this.manual ? { on: where.on, space: where.space } : where); }
+  scanKeyOf(where) { return JSON.stringify([where.base, where.on]); }
+
+  // Takes the place as it is now as `where` (with the keys to tell later changes by) and says what it changed:
+  // `load` when the history must reload, `scan` when the Candidate repos must be looked for again.
+  relocate() {
+    const where = this.locate(), key = this.keyOf(where), scanKey = this.scanKeyOf(where);
+    const moved = { load: key !== this.whereKey, scan: scanKey !== this.scanKey };
+    this.where = where; this.whereKey = key; this.scanKey = scanKey;
+    return moved;
+  }
+
+  // The Refresh button and `r`: looks for the repos again, reloads the history and starts the folder watch afresh.
+  refresh(cx) {
+    this.relocate(); this.stopWatch();
+    this.scan(cx); this.load(cx); cx.notify();
+  }
+
+  // The root folder of the repo around `cwd`, or null when it is in none.
+  async toplevel(cwd, on) {
+    const top = await exec("git", [...READ, "rev-parse", "--show-toplevel"], { cwd, on }).catch(() => null);
+    return top?.code === 0 ? top.stdout.trim() : null;
+  }
+
+  // The repo around the first of these folders that is inside one. A folder that the repo around it
+  // ignores is not part of that repo: a repo kept in a bigger repo's ignored folder has no history
+  // of its own, and must not show the outer one's.
+  async repoAbove(folders, on) {
+    for (const cwd of folders) {
+      const found = await this.toplevel(cwd, on);
+      if (!found) continue;
+      const ignored = await exec("git", [...READ, "check-ignore", "-q", "--", cwd], { cwd: found, on }).catch(() => null);
+      if (ignored?.code === 0) continue;
+      return found;
+    }
+    return null;
+  }
+
+  // Finds the Candidate repos: every repo under the space's folder (see SCAN), plus the one found by
+  // looking up from the terminals and the folder. Runs on open, when the space's folder changes and on Refresh.
+  scan(cx) {
+    if (this.scanning) { this.scanAgain = true; return; }
+    this.scanning = true;
+    this.scanned = new Promise((done) => { this.scanEnd = done; }); // load() waits on it to check the Default repo
+    const where = this.locate(), { base, on } = where;
+    cx.spawn(async (cx) => {
+      try {
+        const found = [];
+        let capped = false, real = base;
+        if (base) {
+          const r = await exec("sh", ["-c", SCAN, "sh", base], { on, timeout: 30000 }).catch(() => null);
+          if (r?.code === 0) {
+            for (const line of r.stdout.split("\n")) {
+              if (line.startsWith("#BASE")) real = line.slice(5);
+              else if (line === "#LIMIT") capped = true;
+              else if (line.startsWith("./") && line.endsWith("/.git")) found.push(line.slice(1, -5));
+            }
+          }
+        }
+        // The scan's paths start at the folder. The repo above is added before the list is cut, so the menu never passes SCAN_MAX.
+        const top = (real ?? "").replace(/\/$/, "");
+        const down = found.map((rel) => top + rel || "/");
+        const above = await this.repoAbove(where.folders, on);
+        const extra = above && !down.includes(above) ? 1 : 0;
+        if (down.length > SCAN_MAX - extra) { down.length = SCAN_MAX - extra; capped = true; }
+        if (extra) down.push(above);
+        this.repos = [...new Set(down)].sort((a, b) => a.localeCompare(b));
+        this.capped = capped; this.realBase = real;
+      } finally {
+        this.scanning = false; this.scanEnd();
+        if (this.scanAgain) { this.scanAgain = false; this.scan(cx); }
+        cx.notify();
+      }
+    });
+  }
+
+  // Every space's Default repo, from shared state.
+  defaults() { const d = shared(DEFAULTS); return d && typeof d === "object" ? d : {}; }
+
+  // The "Set default" / "Unset default" button: writes this space's entry and keeps the other spaces'.
+  toggleDefault(cx) {
+    const id = this.where?.space;
+    if (!id || !this.root) return;
+    const all = { ...this.defaults() };
+    if (all[id] === this.root) delete all[id]; else all[id] = this.root;
+    this.missingDefault = null;
+    setShared(DEFAULTS, all);
+    cx.notify();
+  }
+
+  // How a candidate shows in the menu: the path under the space's folder, "." for the folder itself,
+  // the absolute path for a repo outside it.
+  label(path) {
+    const base = this.realBase ?? this.where?.base ?? "";
+    if (!base || !path) return path ?? "";
+    if (path === base) return ".";
+    const dir = base.endsWith("/") ? base : base + "/";
+    return path.startsWith(dir) ? path.slice(dir.length) : path;
+  }
+
+  // Chooses a repo by hand: it stays until this graph closes, whatever the terminals do.
+  choose(path, cx) {
+    this.menu = false;
+    if (path === this.root && this.manual === path) { cx.notify(); return; }
+    this.manual = path; this.whereKey = this.keyOf(this.where);
+    this.close(); this.input.set_value(""); this.query = ""; this.limit = PAGE; this.note = null;
+    this.stopWatch(); this.load(cx); cx.notify();
   }
 
   load(cx) {
@@ -166,20 +303,30 @@ export default class GitGraph extends View {
     this.loading = true;
     cx.spawn(async (cx) => {
       try {
-        let root = null;
-        for (const cwd of folders) {
-          const top = await exec("git", ["rev-parse", "--show-toplevel"], { cwd, on }).catch(() => null);
-          if (top?.code !== 0) continue;
-          const found = top.stdout.trim();
-          // A folder the repo around it ignores is not part of that repo: a project kept in a bigger
-          // repo's ignored folder has no history of its own, and must not show the outer one's.
-          const ignored = await exec("git", [...READ, "check-ignore", "-q", "--", cwd], { cwd: found, on }).catch(() => null);
-          if (ignored?.code === 0) continue;
-          root = found; break;
+        let root = null, refused = null;
+        if (this.manual) { // picked by hand; if it is not a repo any more (or never was), fall back to looking
+          const top = await this.toplevel(this.manual, on);
+          if (top === this.manual) root = top;
+          else { refused = { ok: false, text: `Not a git repository: ${this.manual}` }; this.manual = null; }
         }
-        if (!root) { this.root = null; this.rows = []; this.index = new Map(); this.close(); this.error = "No git repository in this space"; return; }
+        // The space's Default repo comes next, if it is still one of the Candidate repos; if not, the header says so.
+        const wantedDefault = this.manual || this.where.given ? null : this.defaults()[this.where.space];
+        this.missingDefault = null;
+        if (wantedDefault) {
+          if (this.scanning) await this.scanned;
+          if (this.repos.includes(wantedDefault)) root = wantedDefault; else this.missingDefault = wantedDefault;
+        }
+        if (!root) root = await this.repoAbove(folders, on);
+        if (!root) {
+          if (this.scanning) await this.scanned; // whether there is anything to pick from depends on the scan
+          this.root = null; this.rows = []; this.index = new Map(); this.close();
+          this.error = this.repos.length ? "Pick a repo from the menu" : "No git repository in this space";
+          if (refused) this.note = refused;
+          return;
+        }
         const git = (args) => exec("git", [...READ, ...args], { cwd: root, on });
         if (root !== this.root) { this.close(); this.limit = PAGE; this.note = null; }
+        if (refused) this.note = refused;
         this.root = root;
         const head = await git(["rev-parse", "--verify", "-q", "HEAD"]);
         const branch = await git(["symbolic-ref", "--short", "-q", "HEAD"]);
@@ -221,19 +368,30 @@ export default class GitGraph extends View {
   // Reloads when anything under the repo changes: a commit, a checkout, a fetch, an edit.
   watch(root, cx) {
     if (this.where.on || this.watching === root) return;
+    this.stopWatch();
     this.watching = root;
+    const turn = this.watchTurn;
     cx.spawn(async (cx) => {
       try {
-        while (this.watching === root) {
-          const paths = await watchFolder(root);
+        while (this.watchTurn === turn) {
+          const paths = await (this.watchHandle = watchFolder(root));
+          if (this.watchTurn !== turn) break; // cancelled: another repo, or Refresh, took over
           if (!paths.length) continue;
           await cx.sleep(400);
+          if (this.watchTurn !== turn) break;
           if (appWindow()?.visible === false) { this.stale = true; continue; }
           this.load(cx);
           await cx.sleep(1500); // a busy build must not reload the log on every write
         }
-      } catch { if (this.watching === root) this.watching = null; }
+      } catch { if (this.watchTurn === turn) this.watching = null; }
     });
+  }
+
+  // Ends the folder watch in force, so a loop that is still waiting on it stops instead of piling up.
+  stopWatch() {
+    this.watchTurn = (this.watchTurn ?? 0) + 1;
+    this.watchHandle?.cancel();
+    this.watchHandle = null; this.watching = null;
   }
 
   close() { this.sel = null; this.detail = null; this.file = null; this.diff = []; this.naming = null; this.pulling = null; }
@@ -647,14 +805,40 @@ export default class GitGraph extends View {
           .child(Scrollbar.vertical("gg-diff").viewport_from_layout().absolute().inset_0())));
   }
 
+  // The repo menu in the header: the candidates as paths under the space's folder, the current one marked.
+  picker(t) {
+    const list = [...this.repos];
+    if (this.root && !list.includes(this.root)) list.push(this.root);
+    const trigger = h_flex().id("gg-repo").track_focus(this.menuTrigger).h(26).max_w(260).flex_shrink(1).min_w(0).px(8).gap(6).items_center().rounded(6)
+      .border_1().border_color(this.menu ? t.accent : t.border).text_size(12).text_color(t.foreground).cursor_pointer()
+      .hover((s) => s.bg(t.hover)).on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+      // The Select opens and closes on keys only; a press on the trigger is ours. A press that the Select has
+      // just closed the menu for (it counts as one outside the list) must not open it again.
+      .on_click((_e, cx) => { if (Date.now() - (this.menuClosed ?? 0) > 250) this.menu = !this.menu; cx.notify(); })
+      .child(div().flex_1().min_w(0).truncate().child(this.root ? this.label(this.root) : "No repository"))
+      .child(div().flex_none().text_size(10).text_color(t.dim).child("▾"));
+    const item = (path) => div().id(`gg-repo-${path}`).w_full().flex_none().h(26).px(10).flex().items_center().truncate().text_size(12).cursor_pointer()
+      .text_color(path === this.root ? t.accent : t.foreground).when(path === this.root, (e) => e.font_semibold())
+      .hover((s) => s.bg(t.hover)).on_click((_e, cx) => this.choose(path, cx)).child(this.label(path));
+    const content = v_flex().id("gg-repo-list").track_focus(this.menuFocus).min_w(220).max_w(520).max_h(320).py(4).rounded(8).border_1().border_color(t.border).bg(t.background).shadow_md()
+      .overflow_y_scroll()
+      .children(list.map(item))
+      .when(this.capped, (e) => e.child(div().w_full().flex_none().h(26).px(10).flex().items_center().text_size(12).text_color(t.dim).child(`Limit reached (${SCAN_MAX} repos)`)));
+    return Select.new("gg-repo-select").accessibility_label("Repo").open(this.menu)
+      .track_focus(this.menuTrigger).content_focus_handle(this.menuFocus)
+      .on_open_change((open, cx) => { if (!open && this.menu) this.menuClosed = Date.now(); this.menu = open; cx.notify(); }) // Enter, the down arrow, Escape
+      .child(Popup.new("gg-repo-popup", trigger).anchor("top_left").when(this.menu, (e) => e.content(content)));
+  }
+
   render(cx) {
     const t = theme(), colors = this.palette(t), zoom = Number(settings()?.zoom) || 1;
     if (this.stale && appWindow()?.visible !== false) { this.stale = false; this.load(cx); }
     if (!checking()) this.request(cx);
     // Follows its space: a terminal there moving to another repo moves the graph too.
     if (!checking()) {
-      const where = this.locate(), key = JSON.stringify(where);
-      if (key !== this.whereKey) { this.whereKey = key; this.where = where; this.load(cx); }
+      const moved = this.relocate();
+      if (moved.scan) this.scan(cx);
+      if (moved.load || moved.scan) this.load(cx);
     }
     const width = (this.size?.width ?? 900) / zoom, height = (this.size?.height ?? 600) / zoom, narrow = width < 620;
     // The two boundaries start where they always were and stay where they are dragged to: the
@@ -666,7 +850,9 @@ export default class GitGraph extends View {
     const detailHeight = this.sel ? Math.max(180, Math.min(Math.round(body * (this.split ?? SPLIT)), body - 3 * ROW)) : 0;
     const listHeight = Math.max(60, body - detailHeight);
     const infoW = this.infoW === undefined ? INFO_W : Math.max(INFO_MIN, Math.min(this.infoW, width - GRIP - DIFF_MIN));
-    const count = this.rows.length + (this.more ? 1 : 0), name = this.root ? this.root.split("/").pop() : "";
+    const count = this.rows.length + (this.more ? 1 : 0);
+    const isDefault = Boolean(this.root) && this.defaults()[this.where?.space] === this.root;
+    const status = this.note ?? (this.missingDefault ? { ok: false, text: `Default repo not found: ${this.missingDefault}` } : null); // the last action's result, else the lost Default repo
     const found = this.query ? this.rows.filter((c) => this.matches(c)).length : null;
     return v_flex().id("git-graph").size_full().min_h(0).overflow_hidden().bg(t.background).text_color(t.foreground).text_size(13)
       .track_focus(this.handle)
@@ -687,20 +873,21 @@ export default class GitGraph extends View {
         else if (e.key === "down" || e.key === "j") { this.jump(1, cx); cx.stop_propagation(); }
         else if (e.key === "up" || e.key === "k") { this.jump(-1, cx); cx.stop_propagation(); }
         else if (e.key === "/") { this.input.focus(); cx.stop_propagation(); }
-        else if (e.key === "r") { this.load(cx); cx.stop_propagation(); cx.notify(); }
+        else if (e.key === "r") { this.refresh(cx); cx.stop_propagation(); }
       })
       .child(h_flex().h(HEADER).flex_none().px(14).gap(10).items_center().border_b(1).border_color(t.border)
         .child(div().flex_none().font_semibold().child("Git Graph"))
-        .child(div().flex_none().max_w(200).truncate().text_color(t.muted).child(name))
+        .child(this.picker(t))
+        .when(Boolean(this.root && this.where?.space), (e) => e.child(this.button("gg-default", isDefault ? "Unset default" : "Set default", t, (_e, cx) => this.toggleDefault(cx))))
         .when(Boolean(this.root), (e) => e.child(div().flex_none().max_w(220).truncate().px(6).py(1).rounded(4).border_1().border_color(t.border).text_size(11).text_color(t.muted).child(this.branch ?? "detached HEAD")))
         .child(div().flex_1())
-        .when(Boolean(this.note), (e) => e.child(div().flex_shrink(1).min_w(0).max_w(420).truncate().text_size(11).text_color(this.note.ok ? t.ansi2 : t.ansi1).child(this.note.text)))
+        .when(Boolean(status), (e) => e.child(div().flex_shrink(1).min_w(0).max_w(420).truncate().text_size(11).text_color(status.ok ? t.ansi2 : t.ansi1).child(status.text)))
         .when(found !== null, (e) => e.child(div().flex_none().text_size(11).text_color(t.dim).child(`${found} found`)))
         .child(div().id("gg-find").w(280).flex_shrink(1).min_w(120).h(28).px(10).flex().items_center().rounded(7).border_1().border_color(this.typing ? t.accent : t.border).cursor_text()
           .on_mouse_down("left", (_e, cx) => cx.stop_propagation()).child(Input.new(this.input).h_full().text_size(12).text_color(t.foreground)))
         .child(this.button("gg-terminal", this.opening ? "Opening…" : "Terminal", t, (_e, cx) => this.terminal(cx)))
         .child(this.button("gg-fetch", this.busy ? "Working…" : "Fetch", t, (_e, cx) => this.act(["fetch", "--all"], cx, "Fetched")))
-        .child(this.button("gg-refresh", this.loading ? "Loading…" : "Refresh", t, (_e, cx) => { this.where = this.locate(); this.whereKey = JSON.stringify(this.where); this.watching = null; this.load(cx); cx.notify(); })))
+        .child(this.button("gg-refresh", this.loading ? "Loading…" : "Refresh", t, (_e, cx) => this.refresh(cx))))
       .child(this.columns(t, narrow, graphLanes))
       .child(v_flex().h(listHeight).w_full().flex_none().relative()
         .when(count > 0, (e) => e
