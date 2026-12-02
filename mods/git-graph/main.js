@@ -12,7 +12,7 @@
 
 import { View, div, svg, PathBuilder } from "gpui-kit";
 import { v_flex, h_flex, InputState, Input, Scrollbar, v_virtual_list, VirtualListScrollHandle, Select, Popup } from "gpui-base";
-import { spaces, panes, focused, props, exec, run, watchFolder, theme, settings, checking, nextCommand, shared, setShared, window as appWindow } from "herdr";
+import { spaces, panes, focused, props, exec, run, watchFolder, theme, settings, checking, nextCommand, shared, setShared, layout, window as appWindow } from "herdr";
 
 // Reads write nothing under .git, so the folder watch never wakes itself.
 const READ = ["--no-optional-locks", "-c", "core.fsmonitor=false", "-c", "diff.autoRefreshIndex=false"];
@@ -21,13 +21,19 @@ const LINE = 2, DOT = 7, GAP = 2; // the graph's line thickness, commit dot size
 const COLS = 24, GRAPH_MIN = 48, GRAPH_LANES = 10; // the column titles' height, the graph column's least width, and how many lanes it holds before rows widen it
 const W_HASH = 62, W_AUTHOR = 120, W_DATE = 116; // the fixed columns
 const WORKTREE = "WORKTREE";
-const INFO_W = 420, SLOT = 26; // the commit details column, and one icon button's square
+const INFO_W = 420, SLOT = 26; // the Commit info column, and one icon button's square
 const GRIP = 5, HEADER = 42, SPLIT = 0.48; // a draggable boundary's thickness, the header's height, the details' share of the rest
-const INFO_MIN = 240, DIFF_MIN = 240; // how narrow dragging may make the details column, and the diff beside it
+const INFO_MIN = 240, DIFF_MIN = 240; // how narrow dragging may make the Commit info column, and the diff beside it
+const BADGES_NARROW = 200, BADGES_TINY = 130; // what a narrow row's ref badges may take together, so a long branch name leaves the subject room
+const NARROW = 620, TINY = 420, HEADER2 = 36, STACK_MIN = 100; // the width below which the layout is narrow, and the one below which it is tiny; the narrow header's second row; the least height of Commit info or the diff when stacked
 const ICONS = "mods/git-graph";
 const MARK = "#ffb86c"; // light orange: the selected row's bar and tint, the same in every theme
 // Another mod asks a space's graph to show a commit: setShared(GOTO, { space, sha, at: Date.now() }).
-const GOTO = "git-graph.goto", GOTO_LIMIT = 4800;
+// The switch button hands the repo over the same way, with two more fields: `repo` (the repo's root folder)
+// and `from` ("tab" or "side", where it came from).
+const GOTO = "git-graph.goto", GOTO_LIMIT = 4800, GOTO_TTL = 15000; // the request key, the most commits it loads to find one, how old a request may be (ms)
+// Where each space's Git Graph is now, kept for the tab bar's Graph button: { [spaceId]: "tab" | "side" }.
+const PLACE = "git-graph.place";
 // The Default repo of each space, kept in Herdr's shared state: { [spaceId]: <the repo's root folder> }.
 const DEFAULTS = "git-graph.defaults";
 const US = "\x1f", RS = "\x1e";
@@ -75,7 +81,7 @@ function parseRefs(text) {
 // Gives every commit a lane and the line pieces its row draws. Lanes keep their
 // slot from row to row, so a line only bends where a branch starts or ends.
 // The newest commit takes the leftmost lane and its first-parent line stays there.
-function layout(commits) {
+function arrange(commits) {
   const lanes = []; // slot -> { hash: the commit this lane leads to, color }
   let colors = 0, widest = 1;
   const free = () => { const i = lanes.indexOf(null); return i < 0 ? lanes.length : i; };
@@ -129,6 +135,16 @@ function diffRows(text) {
   });
 }
 
+// The node with this id in Herdr's layout tree.
+function findNode(node, id) {
+  if (node?.id === id) return node;
+  for (const child of node?.children ?? []) {
+    const found = findNode(child, id);
+    if (found) return found;
+  }
+  return null;
+}
+
 export default class GitGraph extends View {
   init(_props, cx) {
     this.rows = []; this.index = new Map(); this.widest = 1; this.limit = PAGE; this.more = false;
@@ -145,10 +161,12 @@ export default class GitGraph extends View {
     this.name.on("focus", (_e, cx) => { this.typing = true; cx.notify(); });
     this.name.on("blur", (_e, cx) => { this.typing = false; cx.notify(); });
     this.repos = []; this.capped = false; this.manual = null; this.menu = false;
+    this.memo = {}; // Side panel: each space's hand-picked repo and selected commit, by space id
     this.menuTrigger = cx.focus_handle(); this.menuFocus = cx.focus_handle();
     if (checking()) return;
     this.relocate();
-    this.scan(cx); this.load(cx);
+    if (this.shown()) { this.scan(cx); this.load(cx); }
+    else { this.rescan = true; this.stale = true; } // opened folded away: reads when first shown
     cx.spawn(async (cx) => {
       for (;;) {
         const command = await nextCommand();
@@ -158,9 +176,46 @@ export default class GitGraph extends View {
     });
   }
 
-  // The space this copy belongs to: the one given, else the one holding its tab.
+  // The layout's block for the Side panel carries props {"side": true}; any other copy is a Tab.
+  side() { return Boolean(props()?.side); }
+
+  // The person's layout as the Side panel sees it: the right column, its stack, and the stack's git-graph child
+  // marked props.side (an unmarked one does not count). Any of the three is undefined when the layout has none.
+  sidePanel() {
+    const root = layout(), panel = findNode(root, "panel"), body = findNode(root, "panel-body");
+    const mine = (body?.children ?? []).filter((c) => c.content?.mod === "git-graph");
+    return { panel, body, own: mine.find((c) => c.content?.props?.side) };
+  }
+
+  // Whether this copy is on screen. The Side panel copy is not when the right column is
+  // folded away or its stack shows something else; a hidden copy must not read git.
+  shown() {
+    if (appWindow()?.visible === false) return false;
+    if (!this.side()) return true;
+    const { panel, body, own } = this.sidePanel();
+    if (!panel || !body) return true;
+    if (panel.hidden) return false;
+    return !own || (body.active ?? body.children?.[0]?.id) === own.id;
+  }
+
+  // The Side panel copy has just moved to another space: puts this one's hand-picked repo, selected commit and
+  // Terminal pane away, takes back the new space's (none: it works the repo out itself). Whatever the old space
+  // showed is dropped, so nothing of it is on screen or acted on while the new space's history loads.
+  enter(id) {
+    // `wanted` is a commit still waiting for its load to select it: a quick flick back must not lose it.
+    if (this.spaceId !== undefined) this.memo[this.spaceId] = { manual: this.manual, sel: this.sel ?? this.wanted, term: this.term };
+    const kept = this.memo[id];
+    this.spaceId = id; this.manual = kept?.manual ?? null; this.wanted = kept?.sel ?? null; this.term = kept?.term ?? null;
+    this.close(); this.input.set_value(""); this.query = ""; this.limit = PAGE; this.note = null;
+    this.root = null; this.rows = []; this.index = new Map(); this.head = this.branch = null; this.changed = [];
+    this.repos = []; this.realBase = null; this.missingDefault = null; this.error = null; this.more = false;
+    this.stopWatch();
+  }
+
+  // The space this copy belongs to: the active one for the Side panel, else the one given, else the one holding its tab.
   space() {
-    const list = spaces(), given = props()?.space;
+    const list = spaces(), given = this.side() ? null : props()?.space;
+    if (this.side()) return list.find((s) => s.active);
     const named = given ? list.find((s) => s.id === given) : null;
     if (named) return named;
     if (!this.tab) {
@@ -193,7 +248,9 @@ export default class GitGraph extends View {
   // Takes the place as it is now as `where` (with the keys to tell later changes by) and says what it changed:
   // `load` when the history must reload, `scan` when the Candidate repos must be looked for again.
   relocate() {
-    const where = this.locate(), key = this.keyOf(where), scanKey = this.scanKeyOf(where);
+    const where = this.locate();
+    if (this.side() && where.space !== this.spaceId) this.enter(where.space);
+    const key = this.keyOf(where), scanKey = this.scanKeyOf(where);
     const moved = { load: key !== this.whereKey, scan: scanKey !== this.scanKey };
     this.where = where; this.whereKey = key; this.scanKey = scanKey;
     return moved;
@@ -301,11 +358,13 @@ export default class GitGraph extends View {
     const { folders, on } = this.where;
     if (!folders.length) { this.root = null; this.rows = []; this.error = "No folder"; return; }
     this.loading = true;
+    const space = this.where.space, moved = () => this.where.space !== space; // the Side panel followed another space: this answer is late
     cx.spawn(async (cx) => {
       try {
         let root = null, refused = null;
         if (this.manual) { // picked by hand; if it is not a repo any more (or never was), fall back to looking
           const top = await this.toplevel(this.manual, on);
+          if (moved()) return;
           if (top === this.manual) root = top;
           else { refused = { ok: false, text: `Not a git repository: ${this.manual}` }; this.manual = null; }
         }
@@ -313,12 +372,15 @@ export default class GitGraph extends View {
         const wantedDefault = this.manual || this.where.given ? null : this.defaults()[this.where.space];
         this.missingDefault = null;
         if (wantedDefault) {
-          if (this.scanning) await this.scanned;
+          while (this.scanning) await this.scanned; // a scan for the space left behind may be ahead of this one's
+          if (moved()) return;
           if (this.repos.includes(wantedDefault)) root = wantedDefault; else this.missingDefault = wantedDefault;
         }
         if (!root) root = await this.repoAbove(folders, on);
+        if (moved()) return;
         if (!root) {
-          if (this.scanning) await this.scanned; // whether there is anything to pick from depends on the scan
+          while (this.scanning) await this.scanned; // whether there is anything to pick from depends on the scan
+          if (moved()) return;
           this.root = null; this.rows = []; this.index = new Map(); this.close();
           this.error = this.repos.length ? "Pick a repo from the menu" : "No git repository in this space";
           if (refused) this.note = refused;
@@ -330,12 +392,14 @@ export default class GitGraph extends View {
         this.root = root;
         const head = await git(["rev-parse", "--verify", "-q", "HEAD"]);
         const branch = await git(["symbolic-ref", "--short", "-q", "HEAD"]);
+        if (moved()) return;
         this.head = head.code === 0 ? head.stdout.trim() : null;
         this.branch = branch.code === 0 ? branch.stdout.trim() : null;
         const commits = [];
         if (this.head) {
           const log = await git(["log", "HEAD", "--branches", "--tags", "--remotes", "--date-order", "--decorate=full",
             "-n", String(this.limit + 1), `--format=%H%x1f%P%x1f%an%x1f%at%x1f%D%x1f%s%x1e`]);
+          if (moved()) return;
           if (log.code !== 0) throw new Error(log.stderr.trim());
           for (const record of log.stdout.split(RS)) {
             const [hash, parents, author, at, refs, subject] = record.replace(/^\n/, "").split(US);
@@ -346,11 +410,12 @@ export default class GitGraph extends View {
         this.more = commits.length > this.limit;
         if (this.more) commits.length = this.limit;
         const status = await git(["status", "--porcelain=v1", "-z", "--no-renames", "--untracked-files=all"]);
+        if (moved()) return;
         const changed = status.code === 0 ? status.stdout.split("\0").filter(Boolean) : [];
         this.changed = changed;
         if (changed.length) commits.unshift({ hash: WORKTREE, parents: this.head ? [this.head] : [], author: "", at: 0, refs: [], subject: `Uncommitted changes (${changed.length})` });
         for (const c of commits) c.find = `${c.subject}\n${c.author}\n${c.hash}\n${c.refs.map((r) => r.name).join("\n")}`.toLowerCase();
-        this.widest = layout(commits);
+        this.widest = arrange(commits);
         this.rows = commits; this.index = new Map(commits.map((c, i) => [c.hash, i])); this.error = null;
         this.reveal(cx);
         if (this.sel && !this.index.has(this.sel)) this.close();
@@ -379,7 +444,7 @@ export default class GitGraph extends View {
           if (!paths.length) continue;
           await cx.sleep(400);
           if (this.watchTurn !== turn) break;
-          if (appWindow()?.visible === false) { this.stale = true; continue; }
+          if (!this.shown()) { this.stale = true; continue; }
           this.load(cx);
           await cx.sleep(1500); // a busy build must not reload the log on every write
         }
@@ -420,6 +485,7 @@ export default class GitGraph extends View {
 
   // This copy's own pane, or undefined when it is not in one (a layout block).
   pane() {
+    if (this.side()) return undefined; // the Side panel is a layout block, in no pane: the main area's focused pane is split
     const copies = panes().filter((p) => p.mod === "git-graph"), f = focused();
     return copies.find((p) => p.pane === f?.pane) ?? copies.find((p) => p.tab === this.tab);
   }
@@ -561,18 +627,28 @@ export default class GitGraph extends View {
   // than this copy (shared state outlives a restart) is ignored unless it just happened.
   request(cx) {
     const ask = shared(GOTO);
-    if (!ask?.sha || ask.at === this.asked) return;
+    if ((!ask?.sha && !ask?.repo) || ask.at === this.asked) return;
+    if (!this.shown()) { // folded away: nothing to show it on
+      if (ask.from && Date.now() - ask.at <= GOTO_TTL) return; // a hand-over from the switch button waits for the copy to show
+      this.asked = ask.at; return;
+    }
     this.asked = ask.at;
-    if (ask.space !== this.space()?.id || Date.now() - ask.at > 15000) return;
-    this.wanted = ask.sha;
+    if (ask.space !== this.space()?.id || Date.now() - ask.at > GOTO_TTL) return;
+    this.wanted = ask.sha ?? null;
+    const repo = ask.repo;
     // render() calls this, and selecting re-renders, which a render may not ask for: do it right after.
-    if (!this.loading) cx.spawn(async (cx) => { await cx.sleep(0); if (!this.loading) this.reveal(cx); cx.notify(); });
+    cx.spawn(async (cx) => {
+      await cx.sleep(0);
+      if (repo && repo !== (ask.from ? this.manual : this.manual ?? this.root)) this.choose(repo, cx); // the repo first (a hand-over always counts as picked by hand); its load reveals the commit
+      else if (!this.loading) this.reveal(cx);
+      cx.notify();
+    });
   }
 
   // Selects the wanted commit, loading older history until it shows up.
   reveal(cx) {
     const sha = this.wanted;
-    if (!sha) return;
+    if (!sha || (this.loading && this.again)) return; // a reload is queued (another repo, or older history): it asks again
     const i = this.index.get(sha);
     if (i !== undefined) {
       this.wanted = null;
@@ -661,16 +737,17 @@ export default class GitGraph extends View {
       .child(div().w(dot).h(dot).flex_none().rounded(dot / 2).bg(hollow ? t.background : color).border(hollow ? 1.5 : 0).border_color(color)));
   }
 
-  badge(ref, t, color) {
+  // `max`: the widest this badge may be. A narrow row shares one budget among its badges, so the subject keeps room.
+  badge(ref, t, color, max = 220) {
     const tint = ref.kind === "tag" ? t.ansi3 : ref.kind === "remote" ? t.muted : color;
     // An outline only; the checked-out branch alone is filled.
-    return div().flex_none().max_w(220).truncate().px(5).h(16).flex().items_center().rounded(4).text_size(10)
+    return div().flex_shrink(1).min_w(0).max_w(max).truncate().px(5).h(16).flex().items_center().rounded(4).text_size(10)
       .border_1().border_color(tint).when(ref.head, (e) => e.bg(tint)).text_color(ref.head ? t.background : t.foreground)
       .when(ref.head && ref.kind !== "head", (e) => e.font_semibold())
       .child(ref.name);
   }
 
-  row(c, t, colors, narrow, lanes) {
+  row(c, t, colors, narrow, tiny, lanes) {
     const selected = this.sel === c.hash, working = c.hash === WORKTREE;
     const color = c.color < 0 ? t.dim : colors[c.color % colors.length];
     return h_flex().id(`commit-${c.hash}`).w_full().h(ROW).flex_none().items_center().gap(8).pr(12).cursor_pointer()
@@ -678,21 +755,21 @@ export default class GitGraph extends View {
       .when(selected, (e) => e.bg(MARK + "40")).when(!this.matches(c), (e) => e.opacity(0.3)).hover((s) => s.bg(t.hover))
       .child(this.graph(c, t, colors, lanes, selected))
       .when(!narrow, (e) => e.child(div().w(W_HASH).flex_none().text_size(11).text_color(t.muted).font_family(settings().font_family ?? "JetBrains Mono").child(working ? "" : c.hash.slice(0, 7))))
-      .child(h_flex().flex_1().min_w(0).gap(6).items_center()
-        .children(c.refs.map((ref) => this.badge(ref, t, color)))
+      .child(h_flex().flex_1().min_w(0).gap(6).items_center().overflow_hidden()
+        .children(c.refs.map((ref) => this.badge(ref, t, color, narrow ? Math.max(40, Math.floor((tiny ? BADGES_TINY : BADGES_NARROW) / c.refs.length)) : 220)))
         .child(div().flex_1().min_w(0).truncate().when(working, (e) => e.text_color(t.muted)).child(c.subject)))
       .when(!narrow, (e) => e.child(div().w(W_AUTHOR).flex_none().truncate().text_color(t.muted).child(c.author)))
-      .child(div().w(W_DATE).flex_none().text_size(12).text_color(t.muted).child(working ? "" : when(c.at)));
+      .when(!tiny, (e) => e.child(div().w(W_DATE).flex_none().text_size(12).text_color(t.muted).child(working ? "" : when(c.at))));
   }
 
   // The column titles above the list. Each sits over its column: the same widths, gap and edges as a row.
-  columns(t, narrow, lanes) {
+  columns(t, narrow, tiny, lanes) {
     return h_flex().w_full().h(COLS).flex_none().items_center().gap(8).pl(3).pr(12).border_b(1).border_color(t.border).text_size(11).text_color(t.dim)
       .child(div().w(this.graphWidth(lanes)).flex_none().pl(PAD - DOT / 2).child("Graph"))
       .when(!narrow, (e) => e.child(div().w(W_HASH).flex_none().child("Commit")))
       .child(div().flex_1().min_w(0).child("Description"))
       .when(!narrow, (e) => e.child(div().w(W_AUTHOR).flex_none().child("Author")))
-      .child(div().w(W_DATE).flex_none().child("Date"));
+      .when(!tiny, (e) => e.child(div().w(W_DATE).flex_none().child("Date")));
   }
 
   button(id, label, t, action) {
@@ -700,10 +777,11 @@ export default class GitGraph extends View {
       .hover((s) => s.bg(t.hover)).on_mouse_down("left", (_e, cx) => cx.stop_propagation()).on_click(action).child(label);
   }
 
-  // A boundary to drag: "row" is the one between the list and the details, "col" the one between
-  // the commit details and the diff. `now` is the size it sets, as drawn. The view's root follows the drag.
+  // A boundary to drag: "row" is the one between the list and Details, "col" the one between Commit info
+  // and the diff side by side, "stack" the one between them when stacked (Commit info above the diff).
+  // `now` is the size it sets, as drawn. The view's root follows the drag.
   grip(axis, now, t) {
-    const row = axis === "row", active = this.drag?.axis === axis;
+    const row = axis !== "col", active = this.drag?.axis === axis;
     return div().id(`gg-grip-${axis}`).flex_none()
       .when(row, (e) => e.w_full().h(GRIP).border_t(1).cursor_row_resize())
       .when(!row, (e) => e.h_full().w(GRIP).border_l(1).cursor_col_resize())
@@ -715,17 +793,78 @@ export default class GitGraph extends View {
   }
 
   // A square button showing only an icon; its name shows as a tooltip on hover.
-  iconButton(id, icon, tip, t, action) {
-    return div().id(id).size(SLOT).flex().flex_none().items_center().justify_center().rounded(6).border_1().border_color(t.border).cursor_pointer()
-      .hover((s) => s.bg(t.hover)).tooltip(tip).on_mouse_down("left", (_e, cx) => cx.stop_propagation()).on_click(action)
-      .child(svg(`${ICONS}/${icon}.svg`).size(14).flex_none().text_color(t.muted));
+  // `off` greys it out and ignores presses; the tooltip still shows.
+  iconButton(id, icon, tip, t, action, on = false, off = false) {
+    return div().id(id).size(SLOT).flex().flex_none().items_center().justify_center().rounded(6).border_1().border_color(t.border)
+      .tooltip(tip).on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+      .when(off, (e) => e.opacity(0.4)).when(!off, (e) => e.cursor_pointer().hover((s) => s.bg(t.hover)).on_click(action))
+      .child(svg(`${ICONS}/${icon}.svg`).size(14).flex_none().text_color(on ? t.accent : t.muted));
   }
 
-  details(t, height, infoW) {
+  // The switch button: a Tab moves to the Side panel, the Side panel copy moves back to a Tab. In a Tab it is
+  // greyed out until the person's layout has a git-graph child in `panel-body`.
+  switcher(t) {
+    if (this.side()) return this.iconButton("gg-switch", "panel-right-close", "Move to a Tab", t, (_e, cx) => this.move(cx));
+    const { panel, own } = this.sidePanel(), ready = Boolean(panel && own);
+    return this.iconButton("gg-switch", "panel-right", ready ? "Move to the Side panel" : "Set up the Side panel first (see README)", t, (_e, cx) => this.move(cx), false, !ready);
+  }
+
+  // Shows a sentence in the header's message place for a few seconds.
+  tell(text, cx) {
+    const note = this.note = { ok: false, text };
+    cx.spawn(async (cx) => { await cx.sleep(6000); if (this.note === note) { this.note = null; cx.notify(); } });
+    cx.notify();
+  }
+
+  // This copy's own pane, for the switch button, which closes it: the focused Git Graph pane, else the only one in
+  // the space's shown tab. null when it cannot be told, so the wrong pane is never closed.
+  ownPane() {
+    const copies = panes().filter((p) => p.mod === "git-graph"), f = focused();
+    const hit = copies.find((p) => p.pane === f?.pane);
+    if (hit) return hit;
+    const shownTab = this.space()?.tabs.find((tab) => tab.active), here = copies.filter((p) => p.tab === shownTab?.id);
+    return here.length === 1 ? here[0] : null;
+  }
+
+  // The switch button's action. The hand-over (space, repo, selected commit) is written first, the move is made
+  // next, and a Tab closes itself last: an instance that closes drops its commands that have not gone out yet.
+  move(cx) {
+    const space = this.space();
+    if (!space) return;
+    const side = this.side(), at = Date.now();
+    const handOver = (to) => {
+      if (this.sel || this.root) setShared(GOTO, { space: space.id, sha: this.sel, repo: this.root, from: side ? "side" : "tab", at });
+      this.asked = at; // this copy does not take its own hand-over back
+      const all = shared(PLACE);
+      setShared(PLACE, { ...(all && typeof all === "object" ? all : {}), [space.id]: to });
+    };
+    if (side) { // back to a Tab: a new tab in this space, then the right column folds away; this copy stays
+      handOver("tab");
+      run("tab.new", { name: "git graph", mod: "git-graph", space: space.id, props: { space: space.id } });
+      run("layout.hide", { id: "panel" });
+      return;
+    }
+    const { panel, body, own: target } = this.sidePanel();
+    if (!panel || !body || !target) return; // the button is greyed out then
+    const mine = this.ownPane();
+    if (!mine) { this.tell("Cannot tell which pane is this Git Graph; click inside it and try again", cx); return; }
+    const alone = panes().filter((p) => p.tab === mine.tab).length === 1; // nothing else in its tab
+    if (alone && space.tabs.length === 1) { this.tell("This is all this space has, so it stays here", cx); return; } // closing it would close the space
+    handOver("side");
+    run("layout.select", { stack: "panel-body", child: target.id });
+    run("layout.show", { id: "panel" });
+    // Only this pane goes; its tab goes with it only when it is all that tab has (what a lone pane's close does is not documented).
+    const close = alone ? ["tab.close", { id: mine.tab }] : ["pane.close", { pane: mine.pane }];
+    cx.spawn(async (cx) => { await cx.sleep(200); run(...close); });
+  }
+
+  // `lay` is { stacked, infoW, infoH }: side by side with Commit info `infoW` wide, or stacked with it `infoH` high.
+  details(t, height, lay) {
+    const { stacked, infoW, infoH } = lay;
     const d = this.detail, working = this.sel === WORKTREE, size = settings().font_size ?? 13, mono = settings().font_family ?? "JetBrains Mono";
     const line = Math.ceil(size * 1.8), char = size * 0.64, gutter = Math.ceil((this.gutter ?? 4) * char) + 2;
     const commit = this.rows[this.index.get(this.sel)];
-    const info = v_flex().id("gg-info").w(infoW).flex_none().h_full().overflow_y_scroll();
+    const info = v_flex().id("gg-info").flex_none().overflow_y_scroll().when(stacked, (e) => e.w_full().h(infoH)).when(!stacked, (e) => e.w(infoW).h_full());
     if (!d) return h_flex().h(height).flex_none().child(div().p(12).text_color(t.dim).child("Loading…"));
     let meta = v_flex().p(12).gap(4).border_b(1).border_color(t.border);
     if (!working) {
@@ -791,10 +930,10 @@ export default class GitGraph extends View {
         .child(div().w(gutter).flex_none().text_right().text_color(t.dim).child(number === undefined ? "" : String(number)))
         .child(div().flex_1().min_w(0).truncate().child(text));
     const rows = this.diff;
-    return h_flex().h(height).flex_none()
+    return (stacked ? v_flex() : h_flex()).h(height).flex_none()
       .child(info.child(meta).when(Boolean(actions), (e) => e.child(actions)).child(files))
-      .child(this.grip("col", infoW, t))
-      .child(v_flex().flex_1().min_w(0).h_full()
+      .child(stacked ? this.grip("stack", infoH, t) : this.grip("col", infoW, t))
+      .child(v_flex().flex_1().min_w(0).min_h(0).when(!stacked, (e) => e.h_full()).when(stacked, (e) => e.w_full())
         .child(h_flex().h(28).flex_none().px(12).gap(8).items_center().border_b(1).border_color(t.border).text_size(11).text_color(t.muted)
           .child(div().flex_1().min_w(0).truncate().child(this.file ?? "Select a file to view its changes"))
           .child(this.button("gg-close", "Close", t, (_e, cx) => { this.close(); cx.notify(); })))
@@ -805,11 +944,59 @@ export default class GitGraph extends View {
           .child(Scrollbar.vertical("gg-diff").viewport_from_layout().absolute().inset_0())));
   }
 
+  // The bar above the column titles. Wide: one row. Narrow: two rows, the title, Repo menu and
+  // buttons (icons only) on the first, the find box and the other labels on the second.
+  // Tiny: the Default repo button is an icon too.
+  header(t, { narrow, tiny, width, status, found, isDefault }) {
+    const title = div().flex_none().font_semibold().child("Git Graph");
+    // Narrow first row: the Select around the repo menu does not shrink, so the menu gets what is left beside the
+    // title and the four icon buttons (padding 28, title about 66, five gaps of 8), or the buttons are pushed out.
+    const menuMax = Math.max(60, Math.min(260, width - 28 - 66 - 4 * SLOT - 5 * 8));
+    const defaultBtn = !(this.root && this.where?.space) ? null : tiny
+      ? this.iconButton("gg-default", "star", isDefault ? "Unset default" : "Set default", t, (_e, cx) => this.toggleDefault(cx), isDefault)
+      : this.button("gg-default", isDefault ? "Unset default" : "Set default", t, (_e, cx) => this.toggleDefault(cx));
+    const branch = () => div().flex_none().max_w(220).truncate().px(6).py(1).rounded(4).border_1().border_color(t.border).text_size(11).text_color(t.muted).child(this.branch ?? "detached HEAD");
+    const note = !status ? null : div().flex_shrink(1).min_w(0).max_w(420).truncate().text_size(11).text_color(status.ok ? t.ansi2 : t.ansi1).child(status.text);
+    const count = found === null ? null : div().flex_none().text_size(11).text_color(t.dim).child(`${found} found`);
+    const find = (wide) => div().id("gg-find").flex_shrink(1).h(28).px(10).flex().items_center().rounded(7).border_1().border_color(this.typing ? t.accent : t.border).cursor_text()
+      .when(wide, (e) => e.w(280).min_w(120)).when(!wide, (e) => e.flex_1().min_w(60))
+      .on_mouse_down("left", (_e, cx) => cx.stop_propagation()).child(Input.new(this.input).h_full().text_size(12).text_color(t.foreground));
+    const terminal = (icons) => icons
+      ? this.iconButton("gg-terminal", "terminal", this.opening ? "Opening…" : "Terminal", t, (_e, cx) => this.terminal(cx))
+      : this.button("gg-terminal", this.opening ? "Opening…" : "Terminal", t, (_e, cx) => this.terminal(cx));
+    const fetch = (icons) => icons
+      ? this.iconButton("gg-fetch", "download", this.busy ? "Working…" : "Fetch", t, (_e, cx) => this.act(["fetch", "--all"], cx, "Fetched"))
+      : this.button("gg-fetch", this.busy ? "Working…" : "Fetch", t, (_e, cx) => this.act(["fetch", "--all"], cx, "Fetched"));
+    const refresh = (icons) => icons
+      ? this.iconButton("gg-refresh", "refresh", this.loading ? "Loading…" : "Refresh", t, (_e, cx) => this.refresh(cx))
+      : this.button("gg-refresh", this.loading ? "Loading…" : "Refresh", t, (_e, cx) => this.refresh(cx));
+    if (!narrow) {
+      return h_flex().h(HEADER).flex_none().px(14).gap(10).items_center().border_b(1).border_color(t.border)
+        .child(title).child(this.picker(t))
+        .when(Boolean(defaultBtn), (e) => e.child(defaultBtn))
+        .when(Boolean(this.root), (e) => e.child(branch()))
+        .child(div().flex_1())
+        .when(Boolean(note), (e) => e.child(note))
+        .when(Boolean(count), (e) => e.child(count))
+        .child(find(true)).child(terminal(false)).child(fetch(false)).child(refresh(false)).child(this.switcher(t));
+    }
+    return v_flex().w_full().flex_none().border_b(1).border_color(t.border)
+      .child(h_flex().h(HEADER).w_full().flex_none().px(14).gap(8).items_center().overflow_hidden()
+        .child(title).child(this.picker(t, menuMax)).child(div().flex_1())
+        .child(terminal(true)).child(fetch(true)).child(refresh(true)).child(this.switcher(t)))
+      .child(h_flex().h(HEADER2).w_full().flex_none().px(14).gap(8).items_center().overflow_hidden().pb(6)
+        .child(find(false))
+        .when(Boolean(count), (e) => e.child(count))
+        .when(Boolean(defaultBtn), (e) => e.child(defaultBtn))
+        .when(Boolean(this.root), (e) => e.child(branch().flex_shrink(1).min_w(0).max_w(tiny ? 100 : 140)))
+        .when(Boolean(note), (e) => e.child(note.max_w(tiny ? 120 : 200))));
+  }
+
   // The repo menu in the header: the candidates as paths under the space's folder, the current one marked.
-  picker(t) {
+  picker(t, max = 260) {
     const list = [...this.repos];
     if (this.root && !list.includes(this.root)) list.push(this.root);
-    const trigger = h_flex().id("gg-repo").track_focus(this.menuTrigger).h(26).max_w(260).flex_shrink(1).min_w(0).px(8).gap(6).items_center().rounded(6)
+    const trigger = h_flex().id("gg-repo").track_focus(this.menuTrigger).h(26).max_w(max).flex_shrink(1).min_w(0).px(8).gap(6).items_center().rounded(6)
       .border_1().border_color(this.menu ? t.accent : t.border).text_size(12).text_color(t.foreground).cursor_pointer()
       .hover((s) => s.bg(t.hover)).on_mouse_down("left", (_e, cx) => cx.stop_propagation())
       // The Select opens and closes on keys only; a press on the trigger is ours. A press that the Select has
@@ -832,24 +1019,37 @@ export default class GitGraph extends View {
 
   render(cx) {
     const t = theme(), colors = this.palette(t), zoom = Number(settings()?.zoom) || 1;
-    if (this.stale && appWindow()?.visible !== false) { this.stale = false; this.load(cx); }
-    if (!checking()) this.request(cx);
+    const shown = this.shown();
     // Follows its space: a terminal there moving to another repo moves the graph too.
     if (!checking()) {
       const moved = this.relocate();
-      if (moved.scan) this.scan(cx);
-      if (moved.load || moved.scan) this.load(cx);
+      if (!shown) { if (moved.scan) this.rescan = true; if (moved.load || moved.scan) this.stale = true; } // read nothing while hidden
+      else {
+        if (moved.scan) this.scan(cx);
+        if (moved.load || moved.scan) this.load(cx);
+      }
+      if (shown && this.stale) { // changes (or a move) while hidden: catch up once
+        this.stale = false;
+        if (this.rescan) { this.rescan = false; this.scan(cx); }
+        this.load(cx);
+      }
+      this.request(cx);
     }
-    const width = (this.size?.width ?? 900) / zoom, height = (this.size?.height ?? 600) / zoom, narrow = width < 620;
+    const width = (this.size?.width ?? (this.side() ? 0 : 900)) / zoom, height = (this.size?.height ?? 600) / zoom, narrow = width < NARROW, tiny = width < TINY;
     // The two boundaries start where they always were and stay where they are dragged to: the
-    // details keep their share of the height, the commit details column its width.
-    const body = height - HEADER - COLS;
+    // Details keep their share of the height, the Commit info column its width.
+    const headerH = narrow ? HEADER + HEADER2 : HEADER;
+    const body = height - headerH - COLS;
     // The graph column is as wide as the history's widest row, up to GRAPH_LANES lanes; only rows
     // with more lanes on screen push their text further right than the titles.
     const graphLanes = Math.min(this.widest, GRAPH_LANES);
     const detailHeight = this.sel ? Math.max(180, Math.min(Math.round(body * (this.split ?? SPLIT)), body - 3 * ROW)) : 0;
     const listHeight = Math.max(60, body - detailHeight);
     const infoW = this.infoW === undefined ? INFO_W : Math.max(INFO_MIN, Math.min(this.infoW, width - GRIP - DIFF_MIN));
+    // Narrow: Commit info above the diff instead of beside it.
+    const innerH = detailHeight - GRIP - 1;
+    const infoH = this.infoH === undefined ? Math.round(innerH * 0.45) : Math.max(STACK_MIN, Math.min(this.infoH, innerH - GRIP - STACK_MIN));
+    const lay = { stacked: narrow, infoW, infoH };
     const count = this.rows.length + (this.more ? 1 : 0);
     const isDefault = Boolean(this.root) && this.defaults()[this.where?.space] === this.root;
     const status = this.note ?? (this.missingDefault ? { ok: false, text: `Default repo not found: ${this.missingDefault}` } : null); // the last action's result, else the lost Default repo
@@ -863,6 +1063,7 @@ export default class GitGraph extends View {
         if (!d) return;
         if (e.pressed_button !== "left") { this.drag = null; cx.notify(); return; } // released outside the window
         if (d.axis === "row") this.split = Math.min(1, Math.max(0, (d.from - (e.position.y - d.at) / zoom) / Math.max(1, body)));
+        else if (d.axis === "stack") this.infoH = d.from + (e.position.y - d.at) / zoom;
         else this.infoW = d.from + (e.position.x - d.at) / zoom;
         cx.notify();
       })
@@ -875,20 +1076,8 @@ export default class GitGraph extends View {
         else if (e.key === "/") { this.input.focus(); cx.stop_propagation(); }
         else if (e.key === "r") { this.refresh(cx); cx.stop_propagation(); }
       })
-      .child(h_flex().h(HEADER).flex_none().px(14).gap(10).items_center().border_b(1).border_color(t.border)
-        .child(div().flex_none().font_semibold().child("Git Graph"))
-        .child(this.picker(t))
-        .when(Boolean(this.root && this.where?.space), (e) => e.child(this.button("gg-default", isDefault ? "Unset default" : "Set default", t, (_e, cx) => this.toggleDefault(cx))))
-        .when(Boolean(this.root), (e) => e.child(div().flex_none().max_w(220).truncate().px(6).py(1).rounded(4).border_1().border_color(t.border).text_size(11).text_color(t.muted).child(this.branch ?? "detached HEAD")))
-        .child(div().flex_1())
-        .when(Boolean(status), (e) => e.child(div().flex_shrink(1).min_w(0).max_w(420).truncate().text_size(11).text_color(status.ok ? t.ansi2 : t.ansi1).child(status.text)))
-        .when(found !== null, (e) => e.child(div().flex_none().text_size(11).text_color(t.dim).child(`${found} found`)))
-        .child(div().id("gg-find").w(280).flex_shrink(1).min_w(120).h(28).px(10).flex().items_center().rounded(7).border_1().border_color(this.typing ? t.accent : t.border).cursor_text()
-          .on_mouse_down("left", (_e, cx) => cx.stop_propagation()).child(Input.new(this.input).h_full().text_size(12).text_color(t.foreground)))
-        .child(this.button("gg-terminal", this.opening ? "Opening…" : "Terminal", t, (_e, cx) => this.terminal(cx)))
-        .child(this.button("gg-fetch", this.busy ? "Working…" : "Fetch", t, (_e, cx) => this.act(["fetch", "--all"], cx, "Fetched")))
-        .child(this.button("gg-refresh", this.loading ? "Loading…" : "Refresh", t, (_e, cx) => this.refresh(cx))))
-      .child(this.columns(t, narrow, graphLanes))
+      .child(this.header(t, { narrow, tiny, width, status, found, isDefault }))
+      .child(this.columns(t, narrow, tiny, graphLanes))
       .child(v_flex().h(listHeight).w_full().flex_none().relative()
         .when(count > 0, (e) => e
           .child(v_virtual_list("gg-rows", count, ROW, (i) => i < this.rows.length ? this.rows[i].hash : "more",
@@ -897,7 +1086,7 @@ export default class GitGraph extends View {
               let lanes = graphLanes;
               for (let i = range.start; i < range.end && i < this.rows.length; i++) lanes = Math.max(lanes, this.rows[i].lanes);
               for (let i = range.start; i < range.end; i++) {
-                if (i < this.rows.length) out.push(this.row(this.rows[i], t, colors, narrow, lanes));
+                if (i < this.rows.length) out.push(this.row(this.rows[i], t, colors, narrow, tiny, lanes));
                 else out.push(h_flex().id("gg-more").w_full().h(ROW).flex_none().justify_center().items_center().text_size(12).text_color(t.accent).cursor_pointer()
                   .hover((s) => s.bg(t.hover)).child(this.loading ? "Loading…" : `Load ${PAGE} more commits`));
               }
@@ -909,7 +1098,7 @@ export default class GitGraph extends View {
               cx.notify();
             }))
           .child(Scrollbar.vertical("gg-rows").viewport_from_layout().absolute().inset_0()))
-        .when(count === 0, (e) => e.child(div().p(14).text_color(t.dim).child(this.error ?? (this.loading ? "Loading history…" : this.root ? "No commits yet" : "No folder")))))
-      .when(Boolean(this.sel), (e) => e.child(this.grip("row", detailHeight, t)).child(this.details(t, detailHeight - GRIP, infoW)));
+        .when(count === 0, (e) => e.child(div().p(14).text_color(t.dim).child(this.error ?? (this.loading || this.stale ? "Loading history…" : this.root ? "No commits yet" : "No folder")))))
+      .when(Boolean(this.sel), (e) => e.child(this.grip("row", detailHeight, t)).child(this.details(t, detailHeight - GRIP, lay)));
   }
 }

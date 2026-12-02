@@ -19,3 +19,19 @@ _Avoid_: Repo list, nested repos
 **Default repo**:
 The **Candidate repo** a **Space** opens its Git Graph on, set by the person.
 _Avoid_: Pinned repo, preferred repo, main repo
+
+**Tab**:
+One of the two places a Git Graph can be open: as a tab in the main area of its **Space**.
+_Avoid_: Layout, pane, block
+
+**Side panel**:
+The other place a Git Graph can be open: the column at the right edge of the app, shared with other mods and showing one of them at a time.
+_Avoid_: Panel, right panel, drawer, layout
+
+**Details**:
+The whole area that appears below the commit list when a commit is selected.
+_Avoid_: Details pane, details panel
+
+**Commit info**:
+The part of **Details** that describes the selected commit and lists its changed files, next to the diff.
+_Avoid_: Details, commit details
