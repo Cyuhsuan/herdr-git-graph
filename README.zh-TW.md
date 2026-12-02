@@ -4,7 +4,7 @@
 
 給 Herdr App 用的 mod：`git-graph`。
 
-把 repo 歷史畫成分支線圖，點 commit 看內容、改動的檔案與 diff。按鈕有 Fetch、Checkout（本機分支落後遠端時會問要不要快轉）、New branch、New tag，這些都不刪除也不改寫歷史。另有 Terminal 按鈕，在線圖下方分割出一個位於 repo 的終端機 pane，可以手動輸入指令，用完關掉。
+把 repo 歷史畫成分支線圖，點 commit 看內容、改動的檔案與 diff。按鈕有 Fetch、Checkout（本機分支落後遠端時會問要不要快轉）、New branch、New tag，這些都不刪除也不改寫歷史。header 的選單會列出 space 裡找到的所有 repo（space 資料夾與往下最多 5 層，跳過隱藏資料夾與 `node_modules`，最多 100 個），可以直接切換；手動選的 repo 會固定到線圖關閉為止，沒選時則跟著 space 的終端機走（終端機都不在 repo 裡時，區塊會提示從選單選一個）。Refresh 與 `r` 會重新掃描 space。選單旁的 Set default 按鈕可以把目前的 repo 設為這個 space 的預設，之後開線圖就先顯示它（重開 app 也有效）；Unset default 取消後回到跟著終端機走；預設的資料夾不見時會略過，並在 header 提示。另有 Terminal 按鈕，在線圖下方分割出一個位於 repo 的終端機 pane，可以手動輸入指令，用完關掉。
 
 ![Git Graph](preview.png)
 

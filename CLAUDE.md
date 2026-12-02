@@ -26,7 +26,7 @@ Herdr writes `gpui-kit.d.ts` and `jsconfig.json` into a mod folder when loading 
 ## Architecture (main.js)
 
 - Imports come only from Herdr's runtime modules: `gpui-kit`, `gpui-base`, `herdr`. The UI is built with GPUI-style builder chains (`h_flex().h(26).px(8)...`), colors only from `theme()`.
-- All repo access goes through `exec("git", ...)` with `{ cwd, on }` so it works for spaces on remote machines. Every read is prefixed with `READ` (`--no-optional-locks`, fsmonitor/autoRefreshIndex off) — reads must never write under `.git`, or `watchFolder` triggers itself and reloads forever.
+- All repo access goes through `exec("git", ...)` with `{ cwd, on }` (the one exception is the Candidate repos scan, a POSIX `sh` script run through `exec("sh", ...)`) so it works for spaces on remote machines. Every read is prefixed with `READ` (`--no-optional-locks`, fsmonitor/autoRefreshIndex off) — reads must never write under `.git`, or `watchFolder` triggers itself and reloads forever.
 - Flow: `space()`/`locate()` pick the repo (props.folder, else the space's terminals' folders, else the space folder; a folder ignored by an outer repo doesn't count) → `load()` runs `git log` with `\x1f`/`\x1e` separators and paging (300 + 1) → `layout()` assigns lanes and per-row line pieces → `render()` draws a virtual list plus the details pane (`details()`), with draggable `grip()` boundaries.
 - Concurrency rules: only one `load` at a time (a request during a load sets a rerun flag); every async step re-checks that the selected commit/file is still current and drops late results.
 - `init` must return early when `checking()` is true (no git, no waiting during `herdr-app check`).
