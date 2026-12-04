@@ -1,7 +1,7 @@
 // Git Graph: the repo's history as a lane graph, with a commit's details,
 // changed files and diffs. It changes the repository only through its buttons:
 // Fetch, Checkout (which offers a fast-forward pull when the local branch is behind
-// its remote), New branch and New tag. None of those deletes or rewrites history.
+// its remote), New branch and New tag. None of those deletes or rewrites history (Fetch only drops remote-tracking refs).
 // The Terminal button splits a terminal pane in the repo under the graph; what is typed there
 // is up to the person.
 //
@@ -864,8 +864,8 @@ export default class GitGraph extends View {
       ? this.iconButton("gg-terminal", "terminal", this.opening ? "Opening…" : "Terminal", t, (_e, cx) => this.terminal(cx))
       : this.button("gg-terminal", this.opening ? "Opening…" : "Terminal", t, (_e, cx) => this.terminal(cx));
     const fetch = (icons) => icons
-      ? this.iconButton("gg-fetch", "download", this.busy ? "Working…" : "Fetch", t, (_e, cx) => this.act(["fetch", "--all"], cx, "Fetched"))
-      : this.button("gg-fetch", this.busy ? "Working…" : "Fetch", t, (_e, cx) => this.act(["fetch", "--all"], cx, "Fetched"));
+      ? this.iconButton("gg-fetch", "download", this.busy ? "Working…" : "Fetch", t, (_e, cx) => this.act(["fetch", "--all", "--prune", "--no-prune-tags"], cx, "Fetched"))
+      : this.button("gg-fetch", this.busy ? "Working…" : "Fetch", t, (_e, cx) => this.act(["fetch", "--all", "--prune", "--no-prune-tags"], cx, "Fetched"));
     const pushBtn = (icons) => this.pushButton(t, icons);
     const refresh = (icons) => icons
       ? this.iconButton("gg-refresh", "refresh", this.loading ? "Loading…" : "Refresh", t, (_e, cx) => this.refresh(cx))
