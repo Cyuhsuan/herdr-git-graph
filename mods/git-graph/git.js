@@ -1,6 +1,7 @@
 // What to ask git for and how to read its output. It imports nothing (not `herdr`, `gpui-*` or `node:*`),
-// so it runs in Herdr and in Node, where test/git.test.js loads it. It only takes stdout strings:
-// running git and checking whether it failed stay in main.js.
+// so it runs in Herdr and in Node, where test/git.test.js loads it. It only takes stdout (or, for
+// remoteGone and remoteRefMissing, stderr) strings; it also holds the arguments of the Delete dialog's writes.
+// Running git and checking whether it failed stay in main.js.
 
 export const WORKTREE = "WORKTREE";
 // Field and record separators of the log and Commit info formats.
@@ -38,6 +39,58 @@ export function branchOf(ref) {
 }
 export function remotesArgs() {
   return ["remote"];
+}
+// Delete dialog: `--` ends the options, so a name starting with `-` is never read as one. -D only with Force Delete.
+export function deleteBranchArgs(name, force) {
+  return ["branch", force ? "-D" : "-d", "--", name];
+}
+
+// Remote branches, for the Delete dialog. Run on every load; "" when it failed (then nothing is greyed out and no
+// "Delete on remote" box shows).
+export function remoteRefsArgs() {
+  return ["for-each-ref", "--format=%(refname)%1f%(symref)", "refs/remotes"];
+}
+// { branches: Set<"R/X">, defaults: Set<"R/X"> }: every remote branch except R/HEAD, and the branch each R/HEAD points to.
+export function remoteRefs(stdout) {
+  const P = "refs/remotes/", branches = new Set(), defaults = new Set();
+  for (const line of stdout.split("\n")) {
+    const [ref, sym = ""] = line.split("\x1f");
+    if (!ref.startsWith(P)) continue;
+    if (ref.endsWith("/HEAD")) { if (sym.startsWith(P)) defaults.add(sym.slice(P.length)); }
+    else branches.add(ref.slice(P.length));
+  }
+  return { branches, defaults };
+}
+// "R/X" -> { remote, branch } using the longest name in `remotes` followed by "/"; null when none fits.
+export function splitRemote(name, remotes) {
+  let best = null;
+  for (const r of remotes) if (name.startsWith(`${r}/`) && name.length > r.length + 1 && (!best || r.length > best.length)) best = r;
+  return best === null ? null : { remote: best, branch: name.slice(best.length + 1) };
+}
+// The remotes (in the order given) that have a branch named `branch` that is not that remote's default branch
+// (what <remote>/HEAD points to): "Delete on remote" never offers to delete a default branch.
+export function sameName(branch, remotes, refs) {
+  return remotes.filter((r) => refs.branches.has(`${r}/${branch}`) && !refs.defaults.has(`${r}/${branch}`));
+}
+// Only from the Delete dialog. The full refspec and `--` keep a name starting with `-` or `+` from being an option or a forced push.
+export function deleteRemoteArgs(remote, branch) {
+  return ["push", "--delete", "--", remote, `refs/heads/${branch}`];
+}
+export function dropRemoteRefArgs(remote, branch) {
+  return ["branch", "-d", "-r", "--", `${remote}/${branch}`];
+}
+// After `push --delete`: the branch was already gone on the remote. A standard server answers "deleting a non-existent ref"
+// and exits 0 (and drops the tracking ref); some fail with "remote ref does not exist".
+export function remoteGone(stderr) {
+  return /deleting a non-existent ref|remote ref does not exist/i.test(stderr);
+}
+// Only the failing message: the push did nothing, so the remote-tracking ref is still there and is dropped by hand.
+export function remoteRefMissing(stderr) {
+  return /remote ref does not exist/i.test(stderr);
+}
+// The hash in git's "Deleted branch x (was abc1234)." (stdout of `branch -d`/`-D`), null when it is not there.
+export function deletedHash(stdout) {
+  return /^Deleted branch .* \(was ([0-9a-f]+)\)\./m.exec(stdout)?.[1] ?? null;
 }
 export function configArgs() {
   return ["config", "-z", "--get-regexp", "^(remote\\.pushdefault|branch\\..*\\.pushremote)$"];

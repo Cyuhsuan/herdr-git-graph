@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { candidateRepos, SCAN, SCAN_MAX, history, arrange, logArgs, statusArgs, WORKTREE, commitInfo, uncommittedInfo, diffArgs, diffRows, metaArgs, filesArgs, numstatArgs, uncommittedNumstatArgs, upstreamArgs, headRefArgs, branchOf, remotesArgs, configArgs, pushState } from "../mods/git-graph/git.js";
+import { candidateRepos, SCAN, SCAN_MAX, history, arrange, logArgs, statusArgs, WORKTREE, commitInfo, uncommittedInfo, diffArgs, diffRows, metaArgs, filesArgs, numstatArgs, uncommittedNumstatArgs, upstreamArgs, headRefArgs, branchOf, remotesArgs, configArgs, pushState, deleteBranchArgs, remoteRefsArgs, remoteRefs, splitRemote, sameName, deleteRemoteArgs, dropRemoteRefArgs, remoteGone, remoteRefMissing, deletedHash } from "../mods/git-graph/git.js";
 
 // ---- History: refs, log, status, lanes ----
 
@@ -500,6 +500,94 @@ test("push state: no remote is off", () => {
   const s = stateOf({ remotes: "" });
   assert.equal(s.kind, "off");
   assert.equal(s.reason, "No remote");
+});
+
+// ---- Delete branch ----
+
+test("delete branch: -d without Force, -D with it", () => {
+  assert.deepEqual(deleteBranchArgs("feat/x", false), ["branch", "-d", "--", "feat/x"]);
+  assert.deepEqual(deleteBranchArgs("feat/x", true), ["branch", "-D", "--", "feat/x"]);
+});
+
+test("delete branch: a name starting with - stays after --", () => {
+  assert.deepEqual(deleteBranchArgs("-f", false), ["branch", "-d", "--", "-f"]);
+});
+
+test("remoteRefs: branches, HEAD symref goes to defaults, several remotes", () => {
+  const out = [
+    "refs/remotes/origin/HEAD" + US + "refs/remotes/origin/main",
+    "refs/remotes/origin/main" + US,
+    "refs/remotes/origin/feat/x" + US,
+    "refs/remotes/up/HEAD" + US + "refs/remotes/up/dev",
+    "refs/remotes/up/dev" + US,
+  ].join("\n") + "\n";
+  const { branches, defaults } = remoteRefs(out);
+  assert.deepEqual([...branches].sort(), ["origin/feat/x", "origin/main", "up/dev"]);
+  assert.deepEqual([...defaults].sort(), ["origin/main", "up/dev"]);
+});
+
+test("remoteRefs: empty output has nothing", () => {
+  const { branches, defaults } = remoteRefs("");
+  assert.equal(branches.size, 0);
+  assert.equal(defaults.size, 0);
+});
+
+test("remoteRefs: a HEAD without a symref adds no default", () => {
+  const { branches, defaults } = remoteRefs("refs/remotes/origin/HEAD" + US + "\n");
+  assert.equal(branches.size, 0);
+  assert.equal(defaults.size, 0);
+});
+
+test("remoteRefsArgs reads refs/remotes with the symref", () => {
+  assert.deepEqual(remoteRefsArgs(), ["for-each-ref", "--format=%(refname)%1f%(symref)", "refs/remotes"]);
+});
+
+test("splitRemote: plain, longest prefix for a remote with a slash, no match", () => {
+  assert.deepEqual(splitRemote("origin/feat/x", ["origin"]), { remote: "origin", branch: "feat/x" });
+  assert.deepEqual(splitRemote("team/fork/main", ["team", "team/fork"]), { remote: "team/fork", branch: "main" });
+  assert.equal(splitRemote("other/main", ["origin"]), null);
+  assert.equal(splitRemote("origin", ["origin"]), null);
+  assert.equal(splitRemote("origin/", ["origin"]), null);
+});
+
+test("sameName: none, one, several remotes", () => {
+  const refs = remoteRefs(["refs/remotes/origin/x" + US, "refs/remotes/up/x" + US, "refs/remotes/up/y" + US].join("\n"));
+  assert.deepEqual(sameName("z", ["origin", "up"], refs), []);
+  assert.deepEqual(sameName("y", ["origin", "up"], refs), ["up"]);
+  assert.deepEqual(sameName("x", ["origin", "up"], refs), ["origin", "up"]);
+});
+
+test("sameName: leaves out a remote where the branch is the default branch", () => {
+  const refs = remoteRefs(["refs/remotes/origin/main" + US, "refs/remotes/origin/HEAD" + US + "refs/remotes/origin/main", "refs/remotes/up/main" + US].join("\n"));
+  assert.deepEqual(sameName("main", ["origin", "up"], refs), ["up"]);
+  assert.deepEqual(sameName("main", ["origin"], refs), []);
+});
+
+test("delete remote: -- and a full refspec keep - and + names from being options or force", () => {
+  assert.deepEqual(deleteRemoteArgs("origin", "feat/x"), ["push", "--delete", "--", "origin", "refs/heads/feat/x"]);
+  assert.deepEqual(deleteRemoteArgs("origin", "-x"), ["push", "--delete", "--", "origin", "refs/heads/-x"]);
+  assert.deepEqual(deleteRemoteArgs("origin", "+x"), ["push", "--delete", "--", "origin", "refs/heads/+x"]);
+  assert.deepEqual(dropRemoteRefArgs("origin", "-x"), ["branch", "-d", "-r", "--", "origin/-x"]);
+});
+
+test("remoteGone: both of git's messages for a branch that was already gone", () => {
+  assert.equal(remoteGone("error: unable to delete 'x': remote ref does not exist\nerror: failed to push"), true);
+  assert.equal(remoteGone("remote: warning: deleting a non-existent ref\nTo /srv/r.git\n - [deleted]         x"), true);
+  assert.equal(remoteGone("remote: Permission denied"), false);
+  assert.equal(remoteGone(""), false);
+});
+
+test("remoteRefMissing: only the failing message, where the tracking ref is left to drop", () => {
+  assert.equal(remoteRefMissing("error: unable to delete 'x': remote ref does not exist"), true);
+  assert.equal(remoteRefMissing("remote: warning: deleting a non-existent ref"), false);
+  assert.equal(remoteRefMissing(""), false);
+});
+
+test("deletedHash: the hash git prints when it deletes a branch", () => {
+  assert.equal(deletedHash("Deleted branch feat/x (was abc1234).\n"), "abc1234");
+  assert.equal(deletedHash("Deleted branch +y (was 4213317)."), "4213317");
+  assert.equal(deletedHash("warning: deleting branch 'x' that has been merged\nDeleted branch x (was 0123abc)."), "0123abc");
+  assert.equal(deletedHash(""), null);
 });
 
 test("push state: detached HEAD and no commits are off", () => {

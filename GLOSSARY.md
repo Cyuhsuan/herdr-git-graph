@@ -51,3 +51,19 @@ _Avoid_: Sync, upload
 **Publish**:
 Sending a current branch that has no **Upstream** to a remote, which creates the branch there and makes it the **Upstream**.
 _Avoid_: First push, initial push, create remote branch
+
+**Remote branch**:
+The local copy of a branch on a remote, as of the last fetch; it says nothing certain about what the remote holds now.
+_Avoid_: Tracking branch, origin branch
+
+**Delete on remote**:
+Removing a branch from the remote itself, which also drops its **Remote branch**; unlike every other button it changes what other people see.
+_Avoid_: Delete remote branch, remote delete
+
+**Force delete**:
+Deleting a local branch that is not merged, so its own commits may end up on no branch at all.
+_Avoid_: Hard delete
+
+**Delete dialog**:
+The box that asks for confirmation before any delete, naming what will be deleted.
+_Avoid_: Popup, delete prompt, confirm box

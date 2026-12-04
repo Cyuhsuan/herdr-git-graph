@@ -1,7 +1,9 @@
 // Git Graph: the repo's history as a lane graph, with a commit's details,
 // changed files and diffs. It changes the repository only through its buttons:
 // Fetch, Checkout (which offers a fast-forward pull when the local branch is behind
-// its remote), New branch and New tag. None of those deletes or rewrites history (Fetch only drops remote-tracking refs).
+// its remote), New branch and New tag, Push/Publish, and Delete on a local or remote branch (only after the Delete dialog's
+// "Yes, delete"; `git branch -d`, `-D` with Force Delete, `git push --delete`, `git branch -d -r`). Nothing rewrites history (Fetch only drops
+// remote-tracking refs) and nothing is deleted without the Delete dialog.
 // The Terminal button splits a terminal pane in the repo under the graph; what is typed there
 // is up to the person.
 //
@@ -12,11 +14,12 @@
 
 import { View, div, svg, PathBuilder } from "gpui-kit";
 import { v_flex, h_flex, InputState, Input, Scrollbar, v_virtual_list, VirtualListScrollHandle, Select, Popup } from "gpui-base";
-import { spaces, panes, focused, props, exec, run, watchFolder, theme, settings, checking, nextCommand, shared, setShared, layout, window as appWindow } from "herdr";
+import { spaces, panes, focused, props, exec, run, watchFolder, theme, settings, checking, nextCommand, shared, setShared, layout, openOverlay, closeOverlay, window as appWindow } from "herdr";
 import {
   WORKTREE, SCAN, SCAN_MAX, candidateRepos, history, logArgs, statusArgs, metaArgs, filesArgs, numstatArgs,
   uncommittedNumstatArgs, commitInfo, uncommittedInfo, diffArgs, diffRows,
-  upstreamArgs, headRefArgs, branchOf, remotesArgs, configArgs, pushState,
+  upstreamArgs, headRefArgs, branchOf, remotesArgs, configArgs, pushState, deleteBranchArgs,
+  remoteRefsArgs, remoteRefs, splitRemote, sameName, deleteRemoteArgs, dropRemoteRefArgs, remoteGone, remoteRefMissing, deletedHash,
 } from "./git.js";
 
 // Reads write nothing under .git, so the folder watch never wakes itself.
@@ -31,6 +34,7 @@ const INFO_MIN = 240, DIFF_MIN = 240; // how narrow dragging may make the Commit
 const BADGES_NARROW = 200, BADGES_TINY = 130; // what a narrow row's ref badges may take together, so a long branch name leaves the subject room
 const NARROW = 620, TINY = 420, HEADER2 = 36, STACK_MIN = 100; // the width below which the layout is narrow, and the one below which it is tiny; the narrow header's second row; the least height of Commit info or the diff when stacked
 const ICONS = "mods/git-graph";
+const said = (r) => (r.stderr || r.stdout).trim().split("\n").slice(0, 3).join(" · "); // a failed command's first three lines
 const MARK = "#ffb86c"; // light orange: the selected row's bar and tint, the same in every theme
 // Another mod asks a space's graph to show a commit: setShared(GOTO, { space, sha, at: Date.now() }).
 // The switch button hands the repo over the same way, with two more fields: `repo` (the repo's root folder)
@@ -38,6 +42,11 @@ const MARK = "#ffb86c"; // light orange: the selected row's bar and tint, the sa
 const GOTO = "git-graph.goto", GOTO_LIMIT = 4800, GOTO_TTL = 15000; // the request key, the most commits it loads to find one, how old a request may be (ms)
 // Where each space's Git Graph is now, kept for the tab bar's Graph button: { [spaceId]: "tab" | "side" }.
 const PLACE = "git-graph.place";
+// The Delete dialog is another copy of this mod (openOverlay, props.dialog). "Yes, delete" answers with
+// setShared(DELETE, { id, force, remote, at }); the graph that opened the dialog runs it if `id` is its own and `at` is recent.
+const DELETE = "git-graph.delete", DELETE_TTL = 15000; // the answer's key, how old an answer may be (ms)
+const WRITE_TIMEOUT = 120000; // a git write may run this long (ms)
+const DIALOG_W = 440, DIALOG_H = { remote: 130, local: 210, localRemote: 244 }; // the Delete dialog's overlay: width, and height by content (title + buttons; + Force Delete and its note; + the remote checkbox)
 // The Default repo of each space, kept in Herdr's shared state: { [spaceId]: <the repo's root folder> }.
 const DEFAULTS = "git-graph.defaults";
 const pad2 = (n) => String(n).padStart(2, "0");
@@ -58,6 +67,13 @@ function findNode(node, id) {
 
 export default class GitGraph extends View {
   init(_props, cx) {
+    // Dialog mode: this copy only draws the Delete dialog. It reads no repo, runs no git, watches no folder and ignores git-graph.goto.
+    if (props()?.dialog) {
+      this.force = false; this.also = false;
+      this.handle = cx.focus_handle();
+      if (!checking()) this.handle.focus();
+      return;
+    }
     this.rows = []; this.index = new Map(); this.widest = 1; this.limit = PAGE; this.more = false;
     this.sel = null; this.detail = null; this.file = null; this.diff = []; this.query = ""; this.size = null;
     this.handle = cx.focus_handle();
@@ -118,7 +134,7 @@ export default class GitGraph extends View {
     const kept = this.memo[id];
     this.spaceId = id; this.manual = kept?.manual ?? null; this.wanted = kept?.sel ?? null; this.term = kept?.term ?? null;
     this.close(); this.input.set_value(""); this.query = ""; this.limit = PAGE; this.note = null;
-    this.root = null; this.rows = []; this.index = new Map(); this.head = this.branch = null; this.changed = []; this.push = null;
+    this.root = null; this.rows = []; this.index = new Map(); this.head = this.branch = null; this.changed = []; this.push = null; this.remotes = null;
     this.repos = []; this.realBase = null; this.missingDefault = null; this.error = null; this.more = false;
     this.stopWatch();
   }
@@ -296,10 +312,13 @@ export default class GitGraph extends View {
         const branchName = ref.code === 0 && ref.stdout.trim() ? branchOf(ref.stdout) : null;
         // Push or Publish: local reads only; a failed command counts as empty output.
         const out = (r) => (r.code === 0 ? r.stdout : "");
-        const [upstream, remotes, config] = branchName && headSha
-          ? await Promise.all([git(upstreamArgs(branchName)), git(remotesArgs()), git(configArgs())])
-          : [{ code: 1 }, { code: 1 }, { code: 1 }];
+        // The remote list and the remote branches are read on every load (Delete dialog); a failed read counts as empty.
+        const [remotes, refs] = await Promise.all([git(remotesArgs()), git(remoteRefsArgs())]);
+        const [upstream, config] = branchName && headSha
+          ? await Promise.all([git(upstreamArgs(branchName)), git(configArgs())])
+          : [{ code: 1 }, { code: 1 }];
         if (moved()) return;
+        this.remotes = { root, names: out(remotes).split("\n").map((l) => l.trim()).filter(Boolean), refs: remoteRefs(out(refs)) };
         // Head, branch and push state change together, so a button never pairs a new repo with an old state.
         this.head = headSha; this.branch = branchName;
         this.push = { ...pushState({ branch: branchName, head: headSha, upstream: out(upstream), remotes: out(remotes), config: out(config) }), root, branch: branchName };
@@ -360,26 +379,150 @@ export default class GitGraph extends View {
     this.watchHandle = null; this.watching = null;
   }
 
-  close() { this.sel = null; this.detail = null; this.file = null; this.diff = []; this.naming = null; this.pulling = null; }
+  close() { this.sel = null; this.detail = null; this.file = null; this.diff = []; this.naming = null; this.pulling = null; this.dismiss(); }
+
+  // Closes the open Delete dialog without running it (the selected commit, repo or space moved on).
+  // The overlay is closed by flushClose() in a task after the next render, as this can be called from render().
+  dismiss() {
+    const d = this.deleting;
+    if (!d) return;
+    this.deleting = null;
+    (this.toClose ??= []).push(d.overlay);
+  }
+
+  flushClose(cx) {
+    const ids = this.toClose;
+    if (!ids?.length) return;
+    this.toClose = [];
+    cx.spawn(async (cx) => {
+      await cx.sleep(0);
+      for (const id of ids) try { closeOverlay(id); } catch { } // already closed by Cancel or Esc
+    });
+  }
+
+  // The red button on a branch row: folds the other boxes, then opens the Delete dialog (one at a time).
+  askDelete(ref) {
+    if (this.busy || !this.root || (ref.kind !== "branch" && ref.kind !== "remote") || ref.head) return;
+    const info = this.remoteInfo();
+    const split = ref.kind === "remote" ? splitRemote(ref.name, info.names) : null; // kept: the remote to delete on is never guessed later
+    if (ref.kind === "remote" && (!split || info.refs.defaults.has(ref.name))) return;
+    const remotes = ref.kind === "branch" ? sameName(ref.name, info.names, info.refs) : [];
+    this.dismiss();
+    this.naming = null; this.name.set_value(""); this.pulling = null;
+    const id = `${Date.now()}-${Math.random().toString(36).slice(2)}`;
+    const height = ref.kind === "remote" ? DIALOG_H.remote : remotes.length ? DIALOG_H.localRemote : DIALOG_H.local;
+    const overlay = openOverlay({ mod: "git-graph", kind: "dialog", modal: true, width: DIALOG_W, height, props: { dialog: { id, kind: ref.kind, name: ref.name, remotes } } });
+    this.deleting = { id, overlay, kind: ref.kind, name: ref.name, remotes, split, sel: this.sel, root: this.root, space: this.where?.space };
+  }
+
+  // The remote names and remote branches read by load(), empty when they belong to another repo or a read failed.
+  remoteInfo() {
+    return this.remotes && this.remotes.root === this.root ? this.remotes : { names: [], refs: remoteRefs("") };
+  }
+
+  // render() calls this. A reply to the dialog this copy opened (same id, under 15s old) runs the delete right after the
+  // render, as a render may not change state. Replies for another id belong to another copy and are ignored.
+  takeDelete(cx) {
+    const d = this.deleting, ans = shared(DELETE);
+    if (!d || !ans || ans.id !== d.id || ans.at === this.answered) return;
+    this.answered = ans.at;
+    if (Date.now() - ans.at > DELETE_TTL) return;
+    cx.spawn(async (cx) => {
+      await cx.sleep(0);
+      if (this.deleting !== d) return;
+      this.deleting = null;
+      if (this.sel !== d.sel || this.root !== d.root || this.where?.space !== d.space) return; // moved on: not executed
+      this.runDelete(d, ans, cx);
+      cx.notify();
+    });
+  }
+
+  // The delete itself, from the Delete dialog only. A remote branch: `push --delete`; if the branch was already gone there, only
+  // the local remote-tracking ref is dropped. A local branch: deleted first (`-d`, or `-D` with Force Delete), and only if that
+  // worked, "Delete on remote" deletes it on each listed remote in turn; a remote that fails is named in red (the local branch is
+  // already gone). The local branch of a remote row is never touched.
+  runDelete(d, ans, cx) {
+    this.write(cx, async (run) => {
+      // { ok, gone } or { ok: false, text }
+      const dropRemote = async (remote, branch) => {
+        const r = await run(deleteRemoteArgs(remote, branch));
+        if (r.code === 0) return { ok: true, gone: remoteGone(r.stderr) }; // the server also drops the tracking ref
+        if (!remoteRefMissing(r.stderr)) return { ok: false, text: said(r) };
+        const dropped = await run(dropRemoteRefArgs(remote, branch));
+        return dropped.code === 0 ? { ok: true, gone: true } : { ok: false, text: said(dropped) };
+      };
+      if (d.kind === "remote") {
+        const res = await dropRemote(d.split.remote, d.split.branch);
+        return { ok: res.ok, text: !res.ok ? res.text : res.gone ? `${d.name} was already gone; removed it here` : `Deleted ${d.name}` };
+      }
+      const r = await run(deleteBranchArgs(d.name, Boolean(ans.force)));
+      if (r.code !== 0) return { ok: false, text: said(r) };
+      const hash = deletedHash(r.stdout), local = `Deleted branch ${d.name}${hash ? ` (was ${hash.slice(0, 7)})` : ""}`;
+      const gone = [];
+      if (ans.remote) for (const remote of d.remotes) {
+        const res = await dropRemote(remote, d.name);
+        if (!res.ok) return { ok: false, text: `${local}, but not on ${remote}: ${res.text}` };
+        if (res.gone) gone.push(`${remote}/${d.name}`);
+      }
+      return { ok: true, text: gone.length ? `${local}; ${gone.join(", ")} was already gone; removed it here` : local };
+    });
+  }
+
+  // Dialog mode's whole screen. Enter is "Yes, delete", Esc is "Cancel".
+  deleteDialog() {
+    const t = theme(), p = props() ?? {}, d = p.dialog ?? {};
+    const yes = () => {
+      setShared(DELETE, { id: d.id, force: this.force, remote: Boolean(this.also), at: Date.now() });
+      closeOverlay(props().overlay);
+    };
+    const box = (on) => div().size(14).flex_none().rounded(3).border_1().border_color(on ? t.ansi1 : t.input).when(on, (e) => e.bg(t.ansi1));
+    const button = (id, label, color, onClick) =>
+      h_flex().id(id).h(32).px(14).items_center().rounded(8).border_1().border_color(color ?? t.input).bg(t.raised).text_color(color ?? t.foreground)
+        .cursor_pointer().hover((s) => s.opacity(0.88)).on_click(onClick).child(label);
+    return v_flex().id("gg-delete").track_focus(this.handle)
+      .on_key_down((e, cx) => {
+        if (e.key === "enter") yes();
+        else if (e.key === "escape") closeOverlay(props().overlay);
+        else return;
+        cx.stop_propagation();
+      })
+      .size_full().min_h(0).p(18).gap(12).rounded(8).bg(t.popover).text_size(13).text_color(t.foreground)
+      .child(div().text_size(13).child(d.kind === "remote" ? `Are you sure you want to delete the remote branch ${d.name}?` : `Are you sure you want to delete the branch ${d.name}?`))
+      .when(d.kind !== "remote", (e) => e.child(v_flex().gap(4)
+        .child(h_flex().id("gg-force").gap(8).items_center().cursor_pointer().on_click((_e, cx) => { this.force = !this.force; cx.notify(); })
+          .child(box(this.force)).child(div().child("Force Delete")))
+        .child(div().pl(22).text_size(11).text_color(t.dim).child("Commits only on this branch will be on no branch (restorable from the hash shown after deleting)."))))
+      .when(d.kind !== "remote" && d.remotes?.length > 0, (e) => e.child(h_flex().id("gg-also").gap(8).items_center().cursor_pointer().on_click((_e, cx) => { this.also = !this.also; cx.notify(); })
+        .child(box(this.also)).child(div().child(`Delete this branch on the remote too (${d.remotes.join(", ")})`))))
+      .child(div().flex_1())
+      .child(h_flex().justify_end().gap(8).text_size(12)
+        .child(button("gg-delete-no", "Cancel", null, () => closeOverlay(props().overlay)))
+        .child(button("gg-delete-yes", "Yes, delete", t.ansi1, yes)));
+  }
 
   // Runs one git command that changes the repo, then reloads. The result shows in the header.
   // `next` ({ args, failed }) is a second command, run only if the first one worked.
   // `done` is the success text, or a function of the finished command's result that returns it.
   act(args, cx, done, next) {
+    this.write(cx, async (run) => {
+      let r = await run(args);
+      if (r.code !== 0) return { ok: false, text: said(r) };
+      if (!next) return { ok: true, text: typeof done === "function" ? done(r) : done };
+      r = await run(next.args);
+      return r.code === 0 ? { ok: true, text: done } : { ok: false, text: `${next.failed}: ${said(r)}` };
+    });
+  }
+
+  // The skeleton of every write (act() and the Delete dialog's runDelete()): one at a time (busy), `job(run)` runs git commands
+  // in the repo and returns the header's note, then the graph reloads.
+  write(cx, job) {
     if (this.busy || !this.root) return;
     this.busy = true; this.note = null;
     const root = this.root, on = this.where.on;
+    const run = (args) => exec("git", args, { cwd: root, on, timeout: WRITE_TIMEOUT });
     cx.spawn(async (cx) => {
-      try {
-        const said = (r) => (r.stderr || r.stdout).trim().split("\n").slice(0, 3).join(" · ");
-        let r = await exec("git", args, { cwd: root, on, timeout: 120000 });
-        if (r.code !== 0) this.note = { ok: false, text: said(r) };
-        else if (!next) this.note = { ok: true, text: typeof done === "function" ? done(r) : done };
-        else {
-          r = await exec("git", next.args, { cwd: root, on, timeout: 120000 });
-          this.note = r.code === 0 ? { ok: true, text: done } : { ok: false, text: `${next.failed}: ${said(r)}` };
-        }
-      } catch (e) { this.note = { ok: false, text: String(e) }; }
+      try { this.note = await job(run); }
+      catch (e) { this.note = { ok: false, text: String(e) }; }
       finally { this.busy = false; this.load(cx); cx.notify(); }
     });
     cx.notify();
@@ -453,7 +596,7 @@ export default class GitGraph extends View {
     if (!keep && this.sel === hash) { this.close(); cx.notify(); return; }
     const same = this.sel === hash, file = same ? this.file : null;
     this.sel = hash;
-    if (!same) { this.detail = null; this.file = null; this.diff = []; this.naming = null; this.pulling = null; }
+    if (!same) { this.detail = null; this.file = null; this.diff = []; this.naming = null; this.pulling = null; this.dismiss(); }
     const root = this.root, on = this.where.on, git = (args) => exec("git", [...READ, ...args], { cwd: root, on });
     cx.spawn(async (cx) => {
       try {
@@ -671,11 +814,12 @@ export default class GitGraph extends View {
 
   // A square button showing only an icon; its name shows as a tooltip on hover.
   // `off` greys it out and ignores presses; the tooltip still shows.
-  iconButton(id, icon, tip, t, action, on = false, off = false) {
+  // `color` overrides the icon's colour (the red Delete button, which stays red when greyed out).
+  iconButton(id, icon, tip, t, action, on = false, off = false, color = null) {
     return div().id(id).size(SLOT).flex().flex_none().items_center().justify_center().rounded(6).border_1().border_color(t.border)
       .tooltip(tip).on_mouse_down("left", (_e, cx) => cx.stop_propagation())
       .when(off, (e) => e.opacity(0.4)).when(!off, (e) => e.cursor_pointer().hover((s) => s.bg(t.hover)).on_click(action))
-      .child(svg(`${ICONS}/${icon}.svg`).size(14).flex_none().text_color(on ? t.accent : t.muted));
+      .child(svg(`${ICONS}/${icon}.svg`).size(14).flex_none().text_color(color ?? (on ? t.accent : t.muted)));
   }
 
   // The Push / Publish button for the current branch (state from load(), see pushState in git.js). Wide it shows
@@ -782,6 +926,7 @@ export default class GitGraph extends View {
     let actions = null;
     if (!working) {
       actions = v_flex().p(12).gap(6).border_b(1).border_color(t.border);
+      const info = this.remoteInfo();
       for (const ref of (commit?.refs ?? []).filter((r) => r.kind !== "head")) {
         const current = ref.kind === "branch" && ref.head;
         const target = ref.kind === "remote" ? ref.name.slice(ref.name.indexOf("/") + 1) : ref.name;
@@ -796,6 +941,16 @@ export default class GitGraph extends View {
             : current
               ? div().id(`gg-current-${ref.name}`).size(SLOT).flex().flex_none().items_center().justify_center().tooltip("Current branch")
                 .child(svg(`${ICONS}/check.svg`).size(14).flex_none().text_color(t.ansi2))
+              : div().size(SLOT).flex_none())
+          // The fourth slot: Delete on a branch row (greyed out on the current branch) and on a remote row (greyed out on its
+          // remote's default branch, the one <remote>/HEAD points to); empty on a tag row.
+          .child(ref.kind === "branch"
+            ? this.iconButton(`gg-delete-${ref.name}`, "trash-2", current ? "Cannot delete the current branch" : "Delete branch", t, () => this.askDelete(ref), false, current, t.ansi1)
+            : ref.kind === "remote" && splitRemote(ref.name, info.names)
+              ? (() => {
+                const def = info.refs.defaults.has(ref.name);
+                return this.iconButton(`gg-delete-remote-${ref.name}`, "trash-2", def ? `Default branch of ${splitRemote(ref.name, info.names).remote}` : "Delete remote branch", t, () => this.askDelete(ref), false, def, t.ansi1);
+              })()
               : div().size(SLOT).flex_none()));
       }
       const ask = this.pulling;
@@ -918,6 +1073,7 @@ export default class GitGraph extends View {
   }
 
   render(cx) {
+    if (props()?.dialog) return this.deleteDialog();
     const t = theme(), colors = this.palette(t), zoom = Number(settings()?.zoom) || 1;
     const shown = this.shown();
     // Follows its space: a terminal there moving to another repo moves the graph too.
@@ -934,6 +1090,8 @@ export default class GitGraph extends View {
         this.load(cx);
       }
       this.request(cx);
+      this.takeDelete(cx);
+      this.flushClose(cx);
     }
     const width = (this.size?.width ?? (this.side() ? 0 : 900)) / zoom, height = (this.size?.height ?? 600) / zoom, narrow = width < NARROW, tiny = width < TINY;
     // The two boundaries start where they always were and stay where they are dragged to: the
