@@ -16,6 +16,7 @@ import { spaces, panes, focused, props, exec, run, watchFolder, theme, settings,
 import {
   WORKTREE, SCAN, SCAN_MAX, candidateRepos, history, logArgs, statusArgs, metaArgs, filesArgs, numstatArgs,
   uncommittedNumstatArgs, commitInfo, uncommittedInfo, diffArgs, diffRows,
+  upstreamArgs, headRefArgs, branchOf, remotesArgs, configArgs, pushState,
 } from "./git.js";
 
 // Reads write nothing under .git, so the folder watch never wakes itself.
@@ -117,7 +118,7 @@ export default class GitGraph extends View {
     const kept = this.memo[id];
     this.spaceId = id; this.manual = kept?.manual ?? null; this.wanted = kept?.sel ?? null; this.term = kept?.term ?? null;
     this.close(); this.input.set_value(""); this.query = ""; this.limit = PAGE; this.note = null;
-    this.root = null; this.rows = []; this.index = new Map(); this.head = this.branch = null; this.changed = [];
+    this.root = null; this.rows = []; this.index = new Map(); this.head = this.branch = null; this.changed = []; this.push = null;
     this.repos = []; this.realBase = null; this.missingDefault = null; this.error = null; this.more = false;
     this.stopWatch();
   }
@@ -279,6 +280,7 @@ export default class GitGraph extends View {
           while (this.scanning) await this.scanned; // whether there is anything to pick from depends on the scan
           if (moved()) return;
           this.root = null; this.rows = []; this.index = new Map(); this.close();
+          this.head = this.branch = null; this.push = null;
           this.error = this.repos.length ? "Pick a repo from the menu" : "No git repository in this space";
           if (refused) this.note = refused;
           return;
@@ -288,10 +290,19 @@ export default class GitGraph extends View {
         if (refused) this.note = refused;
         this.root = root;
         const head = await git(["rev-parse", "--verify", "-q", "HEAD"]);
-        const branch = await git(["symbolic-ref", "--short", "-q", "HEAD"]);
+        const ref = await git(headRefArgs()); // the full ref: a tag named like the branch cannot be mistaken for it
         if (moved()) return;
-        this.head = head.code === 0 ? head.stdout.trim() : null;
-        this.branch = branch.code === 0 ? branch.stdout.trim() : null;
+        const headSha = head.code === 0 ? head.stdout.trim() : null;
+        const branchName = ref.code === 0 && ref.stdout.trim() ? branchOf(ref.stdout) : null;
+        // Push or Publish: local reads only; a failed command counts as empty output.
+        const out = (r) => (r.code === 0 ? r.stdout : "");
+        const [upstream, remotes, config] = branchName && headSha
+          ? await Promise.all([git(upstreamArgs(branchName)), git(remotesArgs()), git(configArgs())])
+          : [{ code: 1 }, { code: 1 }, { code: 1 }];
+        if (moved()) return;
+        // Head, branch and push state change together, so a button never pairs a new repo with an old state.
+        this.head = headSha; this.branch = branchName;
+        this.push = { ...pushState({ branch: branchName, head: headSha, upstream: out(upstream), remotes: out(remotes), config: out(config) }), root, branch: branchName };
         let logStdout = "";
         if (this.head) {
           const log = await git(logArgs(this.limit));
@@ -353,6 +364,7 @@ export default class GitGraph extends View {
 
   // Runs one git command that changes the repo, then reloads. The result shows in the header.
   // `next` ({ args, failed }) is a second command, run only if the first one worked.
+  // `done` is the success text, or a function of the finished command's result that returns it.
   act(args, cx, done, next) {
     if (this.busy || !this.root) return;
     this.busy = true; this.note = null;
@@ -362,7 +374,7 @@ export default class GitGraph extends View {
         const said = (r) => (r.stderr || r.stdout).trim().split("\n").slice(0, 3).join(" · ");
         let r = await exec("git", args, { cwd: root, on, timeout: 120000 });
         if (r.code !== 0) this.note = { ok: false, text: said(r) };
-        else if (!next) this.note = { ok: true, text: done };
+        else if (!next) this.note = { ok: true, text: typeof done === "function" ? done(r) : done };
         else {
           r = await exec("git", next.args, { cwd: root, on, timeout: 120000 });
           this.note = r.code === 0 ? { ok: true, text: done } : { ok: false, text: `${next.failed}: ${said(r)}` };
@@ -666,6 +678,29 @@ export default class GitGraph extends View {
       .child(svg(`${ICONS}/${icon}.svg`).size(14).flex_none().text_color(on ? t.accent : t.muted));
   }
 
+  // The Push / Publish button for the current branch (state from load(), see pushState in git.js). Wide it shows
+  // an icon and a word, narrow only the icon. Greyed out with the reason as tooltip when there is nothing to push to.
+  pushButton(t, icons) {
+    // A state read for another repo (a menu switch is still loading) counts as none.
+    const p = this.push && this.push.root === this.root ? this.push : { kind: "off", reason: "", publish: false };
+    const publish = p.kind === "publish" || (p.kind === "off" && p.publish);
+    const word = publish ? "Publish" : "Push";
+    const tip = this.busy ? "Working…" : p.kind === "push" ? `Push ${p.branch} to ${p.target}` : p.kind === "publish" ? `Publish ${p.branch} to ${p.remote}` : p.reason;
+    const off = p.kind === "off";
+    // Publish names the branch by its full ref and ends the options with `--`, so no name reads as an option or a `+` refspec.
+    const ref = `refs/heads/${p.branch}`;
+    const sent = (r) => (`${r.stderr}\n${r.stdout}`.includes("Everything up-to-date") ? "Everything up-to-date" : `Pushed ${p.branch} to ${p.target}`);
+    const press = (_e, cx) => this.act(p.kind === "push" ? ["push"] : ["push", "-u", "--", p.remote, `${ref}:${ref}`], cx,
+      p.kind === "push" ? sent : `Published ${p.branch} to ${p.remote}`);
+    const icon = publish ? "cloud-upload" : "upload";
+    if (icons) return this.iconButton("gg-push", icon, tip, t, press, false, off);
+    return h_flex().id("gg-push").h(26).px(10).gap(6).flex_none().whitespace_nowrap().items_center().justify_center().rounded(6).border_1().border_color(t.border)
+      .text_size(12).text_color(t.muted).tooltip(tip).on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+      .when(off, (e) => e.opacity(0.4)).when(!off, (e) => e.cursor_pointer().hover((s) => s.bg(t.hover)).on_click(press))
+      .child(svg(`${ICONS}/${icon}.svg`).size(14).flex_none().text_color(t.muted))
+      .child(this.busy ? "Working…" : word);
+  }
+
   // The switch button: a Tab moves to the Side panel, the Side panel copy moves back to a Tab. In a Tab it is
   // greyed out until the person's layout has a git-graph child in `panel-body`.
   switcher(t) {
@@ -809,14 +844,13 @@ export default class GitGraph extends View {
           .child(Scrollbar.vertical("gg-diff").viewport_from_layout().absolute().inset_0())));
   }
 
-  // The bar above the column titles. Wide: one row. Narrow: two rows, the title, Repo menu and
+  // The bar above the column titles. Wide: one row. Narrow: two rows, the Repo menu and
   // buttons (icons only) on the first, the find box and the other labels on the second.
   // Tiny: the Default repo button is an icon too.
   header(t, { narrow, tiny, width, status, found, isDefault }) {
-    const title = div().flex_none().font_semibold().child("Git Graph");
     // Narrow first row: the Select around the repo menu does not shrink, so the menu gets what is left beside the
-    // title and the four icon buttons (padding 28, title about 66, five gaps of 8), or the buttons are pushed out.
-    const menuMax = Math.max(60, Math.min(260, width - 28 - 66 - 4 * SLOT - 5 * 8));
+    // five icon buttons (padding 28, six gaps of 8: the spacer has one on each side), or the buttons are pushed out.
+    const menuMax = Math.max(60, Math.min(260, width - 28 - 5 * SLOT - 6 * 8));
     const defaultBtn = !(this.root && this.where?.space) ? null : tiny
       ? this.iconButton("gg-default", "star", isDefault ? "Unset default" : "Set default", t, (_e, cx) => this.toggleDefault(cx), isDefault)
       : this.button("gg-default", isDefault ? "Unset default" : "Set default", t, (_e, cx) => this.toggleDefault(cx));
@@ -832,23 +866,24 @@ export default class GitGraph extends View {
     const fetch = (icons) => icons
       ? this.iconButton("gg-fetch", "download", this.busy ? "Working…" : "Fetch", t, (_e, cx) => this.act(["fetch", "--all"], cx, "Fetched"))
       : this.button("gg-fetch", this.busy ? "Working…" : "Fetch", t, (_e, cx) => this.act(["fetch", "--all"], cx, "Fetched"));
+    const pushBtn = (icons) => this.pushButton(t, icons);
     const refresh = (icons) => icons
       ? this.iconButton("gg-refresh", "refresh", this.loading ? "Loading…" : "Refresh", t, (_e, cx) => this.refresh(cx))
       : this.button("gg-refresh", this.loading ? "Loading…" : "Refresh", t, (_e, cx) => this.refresh(cx));
     if (!narrow) {
       return h_flex().h(HEADER).flex_none().px(14).gap(10).items_center().border_b(1).border_color(t.border)
-        .child(title).child(this.picker(t))
+        .child(this.picker(t))
         .when(Boolean(defaultBtn), (e) => e.child(defaultBtn))
         .when(Boolean(this.root), (e) => e.child(branch()))
         .child(div().flex_1())
         .when(Boolean(note), (e) => e.child(note))
         .when(Boolean(count), (e) => e.child(count))
-        .child(find(true)).child(terminal(false)).child(fetch(false)).child(refresh(false)).child(this.switcher(t));
+        .child(find(true)).child(terminal(false)).child(fetch(false)).child(pushBtn(false)).child(refresh(false)).child(this.switcher(t));
     }
     return v_flex().w_full().flex_none().border_b(1).border_color(t.border)
       .child(h_flex().h(HEADER).w_full().flex_none().px(14).gap(8).items_center().overflow_hidden()
-        .child(title).child(this.picker(t, menuMax)).child(div().flex_1())
-        .child(terminal(true)).child(fetch(true)).child(refresh(true)).child(this.switcher(t)))
+        .child(this.picker(t, menuMax)).child(div().flex_1())
+        .child(terminal(true)).child(fetch(true)).child(pushBtn(true)).child(refresh(true)).child(this.switcher(t)))
       .child(h_flex().h(HEADER2).w_full().flex_none().px(14).gap(8).items_center().overflow_hidden().pb(6)
         .child(find(false))
         .when(Boolean(count), (e) => e.child(count))

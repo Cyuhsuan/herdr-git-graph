@@ -4,7 +4,7 @@
 
 給 Herdr App 用的 mod：`git-graph`。
 
-把 repo 歷史畫成分支線圖，點 commit 看內容、改動的檔案與 diff。按鈕有 Fetch、Checkout（本機分支落後遠端時會問要不要快轉）、New branch、New tag，這些都不刪除也不改寫歷史。header 的選單會列出 space 裡找到的所有 repo（space 資料夾與往下最多 5 層，跳過隱藏資料夾與 `node_modules`，最多 100 個），可以直接切換；手動選的 repo 會固定到線圖關閉為止，沒選時則跟著 space 的終端機走（終端機都不在 repo 裡時，區塊會提示從選單選一個）。Refresh 與 `r` 會重新掃描 space。選單旁的 Set default 按鈕可以把目前的 repo 設為這個 space 的預設，之後開線圖就先顯示它（重開 app 也有效）；Unset default 取消後回到跟著終端機走；預設的資料夾不見時會略過，並在 header 提示。另有 Terminal 按鈕，在線圖下方分割出一個位於 repo 的終端機 pane，可以手動輸入指令，用完關掉。Git Graph 可以開成 Tab，或開在 Side panel（app 右側欄，和 Files、Changes 並排），header 的按鈕可在兩者之間搬動；Side panel 需要先照下面「Side panel」一節設定一次。寬度窄時（不論在哪個位置）會改成放得下的排法：header 折成兩行、按鈕改成圖示，Details 改成 commit 資訊在上、diff 在下，hash、作者欄（更窄時連日期欄）隱藏，過長的分支與 tag 名稱會截短，讓 commit 標題保持可讀。
+把 repo 歷史畫成分支線圖，點 commit 看內容、改動的檔案與 diff。按鈕有 Fetch、Push（分支還沒推過時顯示 Publish，並以 `-u` 推送；detached HEAD、沒有 commit 或沒有 remote 時變灰，tooltip 說明原因）、Checkout（本機分支落後遠端時會問要不要快轉）、New branch、New tag，這些都不刪除也不改寫歷史。header 的選單會列出 space 裡找到的所有 repo（space 資料夾與往下最多 5 層，跳過隱藏資料夾與 `node_modules`，最多 100 個），可以直接切換；手動選的 repo 會固定到線圖關閉為止，沒選時則跟著 space 的終端機走（終端機都不在 repo 裡時，區塊會提示從選單選一個）。Refresh 與 `r` 會重新掃描 space。選單旁的 Set default 按鈕可以把目前的 repo 設為這個 space 的預設，之後開線圖就先顯示它（重開 app 也有效）；Unset default 取消後回到跟著終端機走；預設的資料夾不見時會略過，並在 header 提示。另有 Terminal 按鈕，在線圖下方分割出一個位於 repo 的終端機 pane，可以手動輸入指令，用完關掉。Git Graph 可以開成 Tab，或開在 Side panel（app 右側欄，和 Files、Changes 並排），header 的按鈕可在兩者之間搬動；Side panel 需要先照下面「Side panel」一節設定一次。寬度窄時（不論在哪個位置）會改成放得下的排法：header 折成兩行、按鈕改成圖示，Details 改成 commit 資訊在上、diff 在下，hash、作者欄（更窄時連日期欄）隱藏，過長的分支與 tag 名稱會截短，讓 commit 標題保持可讀。
 
 ![Git Graph](preview.png)
 

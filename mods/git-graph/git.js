@@ -24,6 +24,50 @@ export function statusArgs() {
   return ["status", "--porcelain=v1", "-z", "--no-renames", "--untracked-files=all"];
 }
 
+// The Push/Publish button's state is read locally in three commands (arguments without the READ
+// options); pushState() turns their stdout into what the button shows.
+export function upstreamArgs(branch) {
+  return ["for-each-ref", "--format=%(upstream:short)%1f%(upstream:track)%1f%(push:short)", `refs/heads/${branch}`];
+}
+// The current branch as a full ref ("refs/heads/main"); a tag of the same name cannot be mistaken for it.
+export function headRefArgs() {
+  return ["symbolic-ref", "-q", "HEAD"];
+}
+export function branchOf(ref) {
+  return ref.trim().replace(/^refs\/heads\//, "");
+}
+export function remotesArgs() {
+  return ["remote"];
+}
+export function configArgs() {
+  return ["config", "-z", "--get-regexp", "^(remote\\.pushdefault|branch\\..*\\.pushremote)$"];
+}
+
+// { kind: "push" | "publish" | "off", remote, upstream, target, reason } for the current branch. `branch` is null
+// when detached, `head` null without commits; the three stdout strings are those of the commands above
+// ("" when one failed or printed nothing). An "off" state has `publish` true when the button would
+// have been Publish (it only shows that icon). For "push", `upstream` is the Upstream and `target` is where a
+// plain `git push` goes (%(push:short): pushRemote and pushDefault count), the upstream when git printed none.
+export function pushState({ branch, head, upstream, remotes, config }) {
+  const off = (reason, publish = false) => ({ kind: "off", remote: null, upstream: null, reason, publish });
+  if (!branch) return off("Detached HEAD: nothing to push");
+  if (!head) return off("No commits yet");
+  const [name = "", track = "", dest = ""] = upstream.replace(/\n$/, "").split(US);
+  if (name && track.trim() !== "[gone]") return { kind: "push", remote: null, upstream: name, target: dest || name, reason: null };
+  const settings = new Map();
+  for (const entry of config.split("\0").filter(Boolean)) {
+    const nl = entry.indexOf("\n");
+    if (nl > 0) settings.set(entry.slice(0, nl), entry.slice(nl + 1));
+  }
+  const list = remotes.split("\n").map((s) => s.trim()).filter(Boolean);
+  if (!list.length) return off("No remote");
+  const prefix = "branch.", suffix = ".pushremote";
+  const key = [...settings.keys()].find((k) => k.startsWith(prefix) && k.endsWith(suffix) && k.slice(prefix.length, -suffix.length) === branch);
+  const remote = (key && settings.get(key)) || settings.get("remote.pushdefault") || (list.length === 1 ? list[0] : list.includes("origin") ? "origin" : null);
+  if (!remote) return off("Several remotes; set remote.pushDefault or push from the Terminal", true);
+  return { kind: "publish", remote, upstream: null, reason: null };
+}
+
 // "HEAD -> refs/heads/main, tag: refs/tags/v1, refs/remotes/origin/main"
 function parseRefs(text) {
   const refs = [];

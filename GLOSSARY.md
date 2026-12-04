@@ -39,3 +39,15 @@ _Avoid_: Details, commit details
 **Uncommitted changes**:
 The row above the newest commit that stands for what the working tree has changed since HEAD; it is listed like a commit but is not one.
 _Avoid_: Worktree commit, working tree row, fake commit
+
+**Upstream**:
+The remote branch the current branch is set to track; a branch without one has never been **Published** (or its remote branch was deleted).
+_Avoid_: Remote branch (that means any local copy of a branch on a remote), tracking branch
+
+**Push**:
+Sending the current branch's new commits to its **Upstream**.
+_Avoid_: Sync, upload
+
+**Publish**:
+Sending a current branch that has no **Upstream** to a remote, which creates the branch there and makes it the **Upstream**.
+_Avoid_: First push, initial push, create remote branch

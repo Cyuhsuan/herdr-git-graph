@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { candidateRepos, SCAN, SCAN_MAX, history, arrange, logArgs, statusArgs, WORKTREE, commitInfo, uncommittedInfo, diffArgs, diffRows, metaArgs, filesArgs, numstatArgs, uncommittedNumstatArgs } from "../mods/git-graph/git.js";
+import { candidateRepos, SCAN, SCAN_MAX, history, arrange, logArgs, statusArgs, WORKTREE, commitInfo, uncommittedInfo, diffArgs, diffRows, metaArgs, filesArgs, numstatArgs, uncommittedNumstatArgs, upstreamArgs, headRefArgs, branchOf, remotesArgs, configArgs, pushState } from "../mods/git-graph/git.js";
 
 // ---- History: refs, log, status, lanes ----
 
@@ -413,4 +413,96 @@ test("candidateRepos: SCAN_MAX found with the repo above among them keeps them a
   const r = candidateRepos(scanOut("#BASE/w", ...manyRepos(SCAN_MAX)), "/w", "/w/r000");
   assert.equal(r.repos.length, SCAN_MAX);
   assert.equal(r.capped, false);
+});
+
+// ---- Push and Publish: push state ----
+
+const sep = "\x1f";
+const stateOf = (o) => pushState({ branch: "feat", head: "abc", upstream: "", remotes: "origin\n", config: "", ...o });
+
+test("push state: args ask only the local repo", () => {
+  assert.deepEqual(upstreamArgs("feat"), ["for-each-ref", "--format=%(upstream:short)%1f%(upstream:track)%1f%(push:short)", "refs/heads/feat"]);
+  assert.deepEqual(remotesArgs(), ["remote"]);
+  assert.equal(configArgs()[0], "config");
+  // git lowercases the section and key names, so the pattern matches both settings the remote rules read.
+  const pattern = new RegExp(configArgs().at(-1));
+  assert.ok(pattern.test("remote.pushdefault"));
+  assert.ok(pattern.test("branch.feat/x.pushremote"));
+  assert.ok(!pattern.test("remote.origin.url"));
+});
+
+test("push state: the branch comes from the full ref, so a same-named tag does not matter", () => {
+  assert.deepEqual(headRefArgs(), ["symbolic-ref", "-q", "HEAD"]);
+  assert.equal(branchOf("refs/heads/main\n"), "main");
+  assert.equal(branchOf("refs/heads/feat/x\n"), "feat/x");
+  assert.equal(branchOf("refs/heads/heads/main\n"), "heads/main");
+});
+
+test("push state: an upstream means push, naming the upstream", () => {
+  assert.deepEqual(stateOf({ upstream: `origin/feat${sep}${sep}origin/feat\n` }), { kind: "push", remote: null, upstream: "origin/feat", target: "origin/feat", reason: null });
+});
+
+test("push state: the target is where git pushes (push:short), not the upstream", () => {
+  const s = stateOf({ upstream: `origin/feat${sep}${sep}fork/feat\n` });
+  assert.equal(s.kind, "push");
+  assert.equal(s.upstream, "origin/feat");
+  assert.equal(s.target, "fork/feat");
+});
+
+test("push state: without a push:short the target falls back to the upstream", () => {
+  assert.equal(stateOf({ upstream: `origin/feat${sep}\n` }).target, "origin/feat");
+});
+
+test("push state: ahead or behind still pushes", () => {
+  assert.equal(stateOf({ upstream: `origin/feat${sep}[ahead 2]\n` }).kind, "push");
+  assert.equal(stateOf({ upstream: `origin/feat${sep}[behind 1]\n` }).kind, "push");
+  assert.equal(stateOf({ upstream: `origin/feat${sep}[ahead 2, behind 1]\n` }).kind, "push");
+});
+
+test("push state: no upstream publishes to the only remote", () => {
+  const s = stateOf({ upstream: `${sep}\n` });
+  assert.equal(s.kind, "publish");
+  assert.equal(s.remote, "origin");
+  assert.equal(s.upstream, null);
+});
+
+test("push state: empty for-each-ref output publishes too", () => {
+  assert.equal(stateOf({ upstream: "" }).kind, "publish");
+});
+
+test("push state: [gone] publishes", () => {
+  const s = stateOf({ upstream: `origin/feat${sep}[gone]\n` });
+  assert.equal(s.kind, "publish");
+  assert.equal(s.remote, "origin");
+});
+
+test("push state: remote order is pushRemote, pushDefault, only remote, origin", () => {
+  const remotes = "origin\nfork\nother\n";
+  const cfg = (...pairs) => pairs.map(([k, v]) => `${k}\n${v}\0`).join("");
+  assert.equal(stateOf({ remotes, config: cfg(["branch.feat.pushremote", "fork"], ["remote.pushdefault", "other"]) }).remote, "fork");
+  assert.equal(stateOf({ remotes, config: cfg(["remote.pushdefault", "other"]) }).remote, "other");
+  assert.equal(stateOf({ remotes: "up\n" }).remote, "up");
+  assert.equal(stateOf({ remotes }).remote, "origin");
+});
+
+test("push state: another branch's pushRemote is ignored", () => {
+  assert.equal(stateOf({ remotes: "origin\nfork\n", config: "branch.main.pushremote\nfork\0" }).remote, "origin");
+});
+
+test("push state: several remotes, no origin, nothing configured is off", () => {
+  const s = stateOf({ remotes: "a\nb\n" });
+  assert.equal(s.kind, "off");
+  assert.equal(s.reason, "Several remotes; set remote.pushDefault or push from the Terminal");
+  assert.equal(s.publish, true);
+});
+
+test("push state: no remote is off", () => {
+  const s = stateOf({ remotes: "" });
+  assert.equal(s.kind, "off");
+  assert.equal(s.reason, "No remote");
+});
+
+test("push state: detached HEAD and no commits are off", () => {
+  assert.deepEqual([stateOf({ branch: null }).kind, stateOf({ branch: null }).reason], ["off", "Detached HEAD: nothing to push"]);
+  assert.deepEqual([stateOf({ head: null }).kind, stateOf({ head: null }).reason], ["off", "No commits yet"]);
 });
