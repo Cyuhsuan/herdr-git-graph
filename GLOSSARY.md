@@ -67,3 +67,15 @@ _Avoid_: Hard delete
 **Delete dialog**:
 The box that asks for confirmation before any delete, naming what will be deleted.
 _Avoid_: Popup, delete prompt, confirm box
+
+**Action**:
+Something the person starts from a button that changes the **Repo** or a remote, such as Fetch, **Push**, Checkout or a delete.
+_Avoid_: Write, operation, command
+
+**Refresh**:
+Re-reading everything the graph shows, started by the person: the **Candidate repos** and the history.
+_Avoid_: Reload, reload all
+
+**Reload**:
+Re-reading the history on its own, after files change or an **Action** ends; the person does not start it.
+_Avoid_: Refresh, auto-refresh, load

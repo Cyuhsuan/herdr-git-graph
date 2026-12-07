@@ -44,8 +44,20 @@ const GOTO = "git-graph.goto", GOTO_LIMIT = 4800, GOTO_TTL = 15000; // the reque
 const PLACE = "git-graph.place";
 // The Delete dialog is another copy of this mod (openOverlay, props.dialog). "Yes, delete" answers with
 // setShared(DELETE, { id, force, remote, at }); the graph that opened the dialog runs it if `id` is its own and `at` is recent.
-const DELETE = "git-graph.delete", DELETE_TTL = 15000; // the answer's key, how old an answer may be (ms)
+const DELETE = "git-graph.delete"; // the Delete dialog's answer key
 const WRITE_TIMEOUT = 120000; // a git write may run this long (ms)
+const SPIN_AFTER = 200, STILL_AFTER = 10000; // an action shows its spinner and message after this long (ms), and its "still waiting" hint after this
+// The actions that write: `verb` is the running word (on the button and in "Still …"), `msg` the header's message, `name` what other buttons wait for.
+const ACTIONS = {
+  fetch: { name: "Fetch", verb: "Fetching…", msg: "Fetching from all remotes…" },
+  push: { name: "Push", verb: "Pushing…", msg: "Pushing…" },
+  publish: { name: "Publish", verb: "Publishing…", msg: "Publishing…" },
+  checkout: { name: "Checkout", verb: "Checking out…", msg: "Checking out…" },
+  pull: { name: "Pull and switch", verb: "Pulling…", msg: "Pulling…" },
+  branch: { name: "New branch", verb: "Creating branch…", msg: "Creating branch…" },
+  tag: { name: "New tag", verb: "Creating tag…", msg: "Creating tag…" },
+  delete: { name: "Delete", verb: "Deleting…", msg: "Deleting…" },
+};
 const DIALOG_W = 440, DIALOG_H = { remote: 130, local: 210, localRemote: 244 }; // the Delete dialog's overlay: width, and height by content (title + buttons; + Force Delete and its note; + the remote checkbox)
 // The Default repo of each space, kept in Herdr's shared state: { [spaceId]: <the repo's root folder> }.
 const DEFAULTS = "git-graph.defaults";
@@ -89,6 +101,9 @@ export default class GitGraph extends View {
     this.name.on("blur", (_e, cx) => { this.typing = false; cx.notify(); });
     this.repos = []; this.capped = false; this.manual = null; this.menu = false;
     this.memo = {}; // Side panel: each space's hand-picked repo and selected commit, by space id
+    this.refreshing = null; // the Refresh in progress: { shown }, until its scan and load have ended
+    this.running = null; // the action that is writing now: { key, verb, msg, root, space, at, shown, still }, until its Reload has ended
+    this.waiting = []; // resolvers of the writes waiting for the next load to end
     this.menuTrigger = cx.focus_handle(); this.menuFocus = cx.focus_handle();
     if (checking()) return;
     this.relocate();
@@ -186,7 +201,19 @@ export default class GitGraph extends View {
   // The Refresh button and `r`: looks for the repos again, reloads the history and starts the folder watch afresh.
   refresh(cx) {
     this.relocate(); this.stopWatch();
-    this.scan(cx); this.load(cx); cx.notify();
+    const r = this.refreshing = { shown: false }; // its spinner shows after SPIN_AFTER ms, until the scan and the load have both ended
+    cx.spawn(async (cx) => {
+      await cx.sleep(SPIN_AFTER);
+      if (this.refreshing !== r) return;
+      r.shown = true; cx.notify();
+    });
+    this.scan(cx); this.load(cx); this.settled();
+    cx.notify();
+  }
+
+  // Ends the Refresh spinner once no scan and no load is running or queued.
+  settled() {
+    if (!this.scanning && !this.scanAgain && !this.loading && !this.again) this.refreshing = null;
   }
 
   // The root folder of the repo around `cwd`, or null when it is in none.
@@ -229,6 +256,7 @@ export default class GitGraph extends View {
       } finally {
         this.scanning = false; this.scanEnd();
         if (this.scanAgain) { this.scanAgain = false; this.scan(cx); }
+        this.settled();
         cx.notify();
       }
     });
@@ -270,7 +298,7 @@ export default class GitGraph extends View {
   load(cx) {
     if (this.loading) { this.again = true; return; }
     const { folders, on } = this.where;
-    if (!folders.length) { this.root = null; this.rows = []; this.error = "No folder"; return; }
+    if (!folders.length) { this.root = null; this.rows = []; this.error = "No folder"; this.waiting.splice(0).forEach((resolve) => resolve()); return; }
     this.loading = true;
     const space = this.where.space, moved = () => this.where.space !== space; // the Side panel followed another space: this answer is late
     cx.spawn(async (cx) => {
@@ -345,6 +373,8 @@ export default class GitGraph extends View {
       finally {
         this.loading = false;
         if (this.again) { this.again = false; this.load(cx); }
+        else this.waiting.splice(0).forEach((resolve) => resolve());
+        this.settled();
         cx.notify();
       }
     });
@@ -402,7 +432,7 @@ export default class GitGraph extends View {
 
   // The red button on a branch row: folds the other boxes, then opens the Delete dialog (one at a time).
   askDelete(ref) {
-    if (this.busy || !this.root || (ref.kind !== "branch" && ref.kind !== "remote") || ref.head) return;
+    if (this.running || !this.root || (ref.kind !== "branch" && ref.kind !== "remote") || ref.head) return;
     const info = this.remoteInfo();
     const split = ref.kind === "remote" ? splitRemote(ref.name, info.names) : null; // kept: the remote to delete on is never guessed later
     if (ref.kind === "remote" && (!split || info.refs.defaults.has(ref.name))) return;
@@ -420,13 +450,18 @@ export default class GitGraph extends View {
     return this.remotes && this.remotes.root === this.root ? this.remotes : { names: [], refs: remoteRefs("") };
   }
 
-  // render() calls this. A reply to the dialog this copy opened (same id, under 15s old) runs the delete right after the
+  // render() calls this. A reply to the dialog this copy opened (same id) runs the delete right after the
   // render, as a render may not change state. Replies for another id belong to another copy and are ignored.
   takeDelete(cx) {
     const d = this.deleting, ans = shared(DELETE);
     if (!d || !ans || ans.id !== d.id || ans.at === this.answered) return;
     this.answered = ans.at;
-    if (Date.now() - ans.at > DELETE_TTL) return;
+    // An action is writing: the answer is not run (and not kept), the header says why in red. Nothing else is cleared.
+    if (this.running) {
+      const name = this.running.name;
+      cx.spawn(async (cx) => { await cx.sleep(0); if (this.deleting === d) { this.deleting = null; this.tell(`Delete was not run: wait for ${name} to finish`, cx); } });
+      return;
+    }
     cx.spawn(async (cx) => {
       await cx.sleep(0);
       if (this.deleting !== d) return;
@@ -442,7 +477,7 @@ export default class GitGraph extends View {
   // worked, "Delete on remote" deletes it on each listed remote in turn; a remote that fails is named in red (the local branch is
   // already gone). The local branch of a remote row is never touched.
   runDelete(d, ans, cx) {
-    this.write(cx, async (run) => {
+    this.write(cx, "delete", `${d.kind}:${d.name}`, async (run) => {
       // { ok, gone } or { ok: false, text }
       const dropRemote = async (remote, branch) => {
         const r = await run(deleteRemoteArgs(remote, branch));
@@ -503,8 +538,8 @@ export default class GitGraph extends View {
   // Runs one git command that changes the repo, then reloads. The result shows in the header.
   // `next` ({ args, failed }) is a second command, run only if the first one worked.
   // `done` is the success text, or a function of the finished command's result that returns it.
-  act(args, cx, done, next) {
-    this.write(cx, async (run) => {
+  act(key, args, cx, done, next, item = null) {
+    this.write(cx, key, item, async (run) => {
       let r = await run(args);
       if (r.code !== 0) return { ok: false, text: said(r) };
       if (!next) return { ok: true, text: typeof done === "function" ? done(r) : done };
@@ -513,19 +548,50 @@ export default class GitGraph extends View {
     });
   }
 
-  // The skeleton of every write (act() and the Delete dialog's runDelete()): one at a time (busy), `job(run)` runs git commands
-  // in the repo and returns the header's note, then the graph reloads.
-  write(cx, job) {
-    if (this.busy || !this.root) return;
-    this.busy = true; this.note = null;
-    const root = this.root, on = this.where.on;
+  // The skeleton of every write (act() and the Delete dialog's runDelete()): one at a time (`running`), `job(run)` runs git
+  // commands in the repo and returns the result for the header. `key` names it in ACTIONS. It keeps running until the Reload
+  // it starts has ended, and only then shows the result, so the result and the new badges appear together. Its spinner and
+  // message show after SPIN_AFTER ms (`shown`), the "still waiting" hint after STILL_AFTER (`still`).
+  write(cx, key, item, job) {
+    if (this.running || !this.root) return;
+    const root = this.root, on = this.where.on, space = this.where.space;
+    const r = this.running = { key, item, ...ACTIONS[key], root, space, at: Date.now(), shown: false, still: false };
+    this.note = null;
     const run = (args) => exec("git", args, { cwd: root, on, timeout: WRITE_TIMEOUT });
     cx.spawn(async (cx) => {
-      try { this.note = await job(run); }
-      catch (e) { this.note = { ok: false, text: String(e) }; }
-      finally { this.busy = false; this.load(cx); cx.notify(); }
+      await cx.sleep(SPIN_AFTER);
+      if (this.running !== r) return;
+      r.shown = true; cx.notify();
+      await cx.sleep(STILL_AFTER - SPIN_AFTER);
+      if (this.running !== r) return;
+      r.still = true; cx.notify();
+    });
+    cx.spawn(async (cx) => {
+      let note;
+      try { note = await job(run); }
+      catch (e) { note = { ok: false, text: String(e) }; }
+      // Bound to its repo: if another one is showing by now, the result is dropped and nothing reloads.
+      // Hidden (Side panel folded away): no git read; it waits to be shown, which reloads once.
+      let here = this.root === root, caught = false; // caught: the render that showed it again already started the Reload
+      if (here && !this.shown()) {
+        this.stale = true;
+        while (this.running === r && this.root === root && !this.shown()) await cx.sleep(300);
+        here = this.running === r && this.root === root;
+        if (here && !this.stale) caught = true;
+        else if (here) this.stale = false; // this Reload is the catch-up: render has nothing left to do
+      }
+      if (here && caught) { if (this.loading) await new Promise((resolve) => this.waiting.push(resolve)); }
+      else if (here) await this.reloaded(cx);
+      this.running = null;
+      if (here && this.root === root) this.note = note;
+      cx.notify();
     });
     cx.notify();
+  }
+
+  // Runs a load and resolves once a load has ended with none queued behind it.
+  reloaded(cx) {
+    return new Promise((resolve) => { this.waiting.push(resolve); this.load(cx); });
   }
 
   // This copy's own pane, or undefined when it is not in one (a layout block).
@@ -560,8 +626,8 @@ export default class GitGraph extends View {
   // Checkout of a remote branch. When a local branch of the same name is behind it, asks
   // first: switching alone would land on the stale local branch.
   checkout(ref, target, cx) {
-    if (ref.kind !== "remote") { this.act(["switch", target], cx, `Switched to ${target}`); return; }
-    if (this.busy || !this.root) return;
+    if (ref.kind !== "remote") { this.act("checkout", ["switch", target], cx, `Switched to ${target}`, null, `${ref.kind}:${ref.name}`); return; }
+    if (this.running || !this.root) return;
     const root = this.root, on = this.where.on, hash = this.sel;
     cx.spawn(async (cx) => {
       let behind = 0;
@@ -571,7 +637,7 @@ export default class GitGraph extends View {
       } catch { }
       if (this.sel !== hash) return;
       if (behind > 0) { this.naming = null; this.pulling = { name: ref.name, target, remote: ref.name.slice(0, ref.name.indexOf("/")), behind }; }
-      else this.act(["switch", target], cx, `Switched to ${target}`);
+      else this.act("checkout", ["switch", target], cx, `Switched to ${target}`, null, `${ref.kind}:${ref.name}`);
       cx.notify();
     });
   }
@@ -579,17 +645,17 @@ export default class GitGraph extends View {
   // Switches to the local branch, then fast-forwards it to its remote. Never merges or rebases.
   pull(cx) {
     const p = this.pulling;
-    if (!p) return;
+    if (!p || this.running) return; // while an action runs the question stays
     this.pulling = null;
-    this.act(["switch", p.target], cx, `Switched to ${p.target} and pulled ${p.name}`,
-      { args: ["pull", "--ff-only", p.remote, p.target], failed: `Switched to ${p.target}, but the pull failed` });
+    this.act("pull", ["switch", p.target], cx, `Switched to ${p.target} and pulled ${p.name}`,
+      { args: ["pull", "--ff-only", p.remote, p.target], failed: `Switched to ${p.target}, but the pull failed` }, `remote:${p.name}`);
   }
 
   create(cx) {
     const name = this.name.value().trim(), kind = this.naming, hash = this.sel;
-    if (!name || !kind || !hash || hash === WORKTREE) return;
+    if (!name || !kind || !hash || hash === WORKTREE || this.running) return; // while an action runs the typed name stays
     this.naming = null; this.name.set_value(""); this.typing = false; this.handle.focus();
-    this.act(kind === "tag" ? ["tag", "--", name, hash] : ["branch", "--", name, hash], cx, `Created ${kind} ${name}`);
+    this.act(kind, kind === "tag" ? ["tag", "--", name, hash] : ["branch", "--", name, hash], cx, `Created ${kind} ${name}`);
   }
 
   select(hash, cx, keep = false) {
@@ -792,9 +858,25 @@ export default class GitGraph extends View {
       .when(!tiny, (e) => e.child(div().w(W_DATE).flex_none().child("Date")));
   }
 
-  button(id, label, t, action) {
-    return div().id(id).h(26).px(10).flex().flex_none().whitespace_nowrap().items_center().justify_center().rounded(6).border_1().border_color(t.border).text_size(12).text_color(t.muted).cursor_pointer()
-      .hover((s) => s.bg(t.hover)).on_mouse_down("left", (_e, cx) => cx.stop_propagation()).on_click(action).child(label);
+  // How a button shows while an action runs: `{ wait, spin }`. `keys` are the actions the button is for, `item` the ref it is on:
+  // the one pressed (same key, item and repo) spins instead of greying out and has no `wait`; every other button gets `wait`,
+  // its tooltip (no hover, presses ignored). With nothing running both are empty. A button for no action passes no keys.
+  pressed(keys = [], item = null) {
+    const r = this.running;
+    if (!r) return { wait: null, spin: false };
+    if (keys.includes(r.key) && r.item === item && r.root === this.root) return { wait: null, spin: r.shown };
+    return { wait: `Wait for ${r.name} to finish`, spin: false };
+  }
+
+  // `state` is pressed()'s answer: `spin` swaps in the spinner before the label (which is then the running word, always wider
+  // than the idle one), `wait` greys the button out.
+  button(id, label, t, action, state = null) {
+    const spinning = Boolean(state?.spin), wait = state?.wait ?? null;
+    return div().id(id).h(26).px(10).flex().flex_none().whitespace_nowrap().items_center().justify_center().rounded(6).border_1().border_color(t.border).text_size(12).text_color(t.muted)
+      .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+      .when(Boolean(wait), (e) => e.opacity(0.4).tooltip(wait))
+      .when(!wait, (e) => e.cursor_pointer().hover((s) => s.bg(t.hover)).on_click(action))
+      .child(spinning ? h_flex().gap(6).items_center().child(this.spinner(t)).child(label) : label);
   }
 
   // A boundary to drag: "row" is the one between the list and Details, "col" the one between Commit info
@@ -812,14 +894,22 @@ export default class GitGraph extends View {
       });
   }
 
+  // The spinner of a running action: Lucide's loader-circle, turned natively (no re-render).
+  spinner(t) {
+    return svg(`${ICONS}/loader-circle.svg`).size(14).flex_none().text_color(t.muted).spin(800);
+  }
+
   // A square button showing only an icon; its name shows as a tooltip on hover.
   // `off` greys it out and ignores presses; the tooltip still shows.
   // `color` overrides the icon's colour (the red Delete button, which stays red when greyed out).
-  iconButton(id, icon, tip, t, action, on = false, off = false, color = null) {
+  // `o`: `on` (accent colour), `off` (greyed out on its own), `color`, `state` (pressed()'s answer: wait greys it out with its tooltip, spin).
+  iconButton(id, icon, tip, t, action, o = {}) {
+    const { on = false, color = null, state = null } = o, off = Boolean(o.off || state?.wait), spinning = Boolean(state?.spin);
+    tip = state?.wait ?? tip;
     return div().id(id).size(SLOT).flex().flex_none().items_center().justify_center().rounded(6).border_1().border_color(t.border)
       .tooltip(tip).on_mouse_down("left", (_e, cx) => cx.stop_propagation())
       .when(off, (e) => e.opacity(0.4)).when(!off, (e) => e.cursor_pointer().hover((s) => s.bg(t.hover)).on_click(action))
-      .child(svg(`${ICONS}/${icon}.svg`).size(14).flex_none().text_color(color ?? (on ? t.accent : t.muted)));
+      .child(spinning ? this.spinner(t) : svg(`${ICONS}/${icon}.svg`).size(14).flex_none().text_color(color ?? (on ? t.accent : t.muted)));
   }
 
   // The Push / Publish button for the current branch (state from load(), see pushState in git.js). Wide it shows
@@ -829,28 +919,31 @@ export default class GitGraph extends View {
     const p = this.push && this.push.root === this.root ? this.push : { kind: "off", reason: "", publish: false };
     const publish = p.kind === "publish" || (p.kind === "off" && p.publish);
     const word = publish ? "Publish" : "Push";
-    const tip = this.busy ? "Working…" : p.kind === "push" ? `Push ${p.branch} to ${p.target}` : p.kind === "publish" ? `Publish ${p.branch} to ${p.remote}` : p.reason;
-    const off = p.kind === "off";
+    const state = this.pressed(["push", "publish"]);
+    const tip = state.wait ?? (p.kind === "push" ? `Push ${p.branch} to ${p.target}` : p.kind === "publish" ? `Publish ${p.branch} to ${p.remote}` : p.reason);
+    const off = p.kind === "off" || Boolean(state.wait);
     // Publish names the branch by its full ref and ends the options with `--`, so no name reads as an option or a `+` refspec.
     const ref = `refs/heads/${p.branch}`;
     const sent = (r) => (`${r.stderr}\n${r.stdout}`.includes("Everything up-to-date") ? "Everything up-to-date" : `Pushed ${p.branch} to ${p.target}`);
-    const press = (_e, cx) => this.act(p.kind === "push" ? ["push"] : ["push", "-u", "--", p.remote, `${ref}:${ref}`], cx,
+    const press = (_e, cx) => this.act(p.kind === "push" ? "push" : "publish", p.kind === "push" ? ["push"] : ["push", "-u", "--", p.remote, `${ref}:${ref}`], cx,
       p.kind === "push" ? sent : `Published ${p.branch} to ${p.remote}`);
     const icon = publish ? "cloud-upload" : "upload";
-    if (icons) return this.iconButton("gg-push", icon, tip, t, press, false, off);
+    const spinning = state.spin;
+    if (icons) return this.iconButton("gg-push", icon, tip, t, press, { off, state });
     return h_flex().id("gg-push").h(26).px(10).gap(6).flex_none().whitespace_nowrap().items_center().justify_center().rounded(6).border_1().border_color(t.border)
       .text_size(12).text_color(t.muted).tooltip(tip).on_mouse_down("left", (_e, cx) => cx.stop_propagation())
       .when(off, (e) => e.opacity(0.4)).when(!off, (e) => e.cursor_pointer().hover((s) => s.bg(t.hover)).on_click(press))
-      .child(svg(`${ICONS}/${icon}.svg`).size(14).flex_none().text_color(t.muted))
-      .child(this.busy ? "Working…" : word);
+      .child(spinning ? this.spinner(t) : svg(`${ICONS}/${icon}.svg`).size(14).flex_none().text_color(t.muted))
+      .child(spinning ? this.running.verb : word);
   }
 
   // The switch button: a Tab moves to the Side panel, the Side panel copy moves back to a Tab. In a Tab it is
   // greyed out until the person's layout has a git-graph child in `panel-body`.
   switcher(t) {
-    if (this.side()) return this.iconButton("gg-switch", "panel-right-close", "Move to a Tab", t, (_e, cx) => this.move(cx));
+    const state = this.pressed();
+    if (this.side()) return this.iconButton("gg-switch", "panel-right-close", "Move to a Tab", t, (_e, cx) => this.move(cx), { state });
     const { panel, own } = this.sidePanel(), ready = Boolean(panel && own);
-    return this.iconButton("gg-switch", "panel-right", ready ? "Move to the Side panel" : "Set up the Side panel first (see README)", t, (_e, cx) => this.move(cx), false, !ready);
+    return this.iconButton("gg-switch", "panel-right", ready ? "Move to the Side panel" : "Set up the Side panel first (see README)", t, (_e, cx) => this.move(cx), { off: !ready, state });
   }
 
   // Shows a sentence in the header's message place for a few seconds.
@@ -925,10 +1018,13 @@ export default class GitGraph extends View {
     meta = meta.child(v_flex().pt(4).children(d.message.map((text, i) => div().when(i === 0, (e) => e.font_semibold()).min_h(18).child(text || " "))));
     let actions = null;
     if (!working) {
+      // The button of the running action spins instead of greying out; `st` finds it by the action's key and the ref it is on.
+      const idle = this.pressed(), st = (keys, item) => this.pressed(keys, item);
       actions = v_flex().p(12).gap(6).border_b(1).border_color(t.border);
       const info = this.remoteInfo();
       for (const ref of (commit?.refs ?? []).filter((r) => r.kind !== "head")) {
         const current = ref.kind === "branch" && ref.head;
+        const item = `${ref.kind}:${ref.name}`, CO = ["checkout", "pull"], DEL = ["delete"];
         const target = ref.kind === "remote" ? ref.name.slice(ref.name.indexOf("/") + 1) : ref.name;
         actions = actions.child(h_flex().gap(6).items_center()
           .child(div().w(46).flex_none().text_size(11).text_color(t.dim).child(ref.kind))
@@ -937,7 +1033,7 @@ export default class GitGraph extends View {
           .child(this.iconButton(`gg-copy-${ref.kind}-${ref.name}`, this.copied === ref.name ? "check" : "copy", this.copied === ref.name ? "Copied" : "Copy name", t,
             (_e, cx) => { cx.write_to_clipboard(ref.name); this.copied = ref.name; cx.notify(); }))
           .child(ref.kind !== "tag" && !current
-            ? this.iconButton(`gg-checkout-${ref.kind}-${ref.name}`, "checkout", "Checkout", t, (_e, cx) => this.checkout(ref, target, cx))
+            ? this.iconButton(`gg-checkout-${ref.kind}-${ref.name}`, "checkout", "Checkout", t, (_e, cx) => this.checkout(ref, target, cx), { state: st(CO, item) })
             : current
               ? div().id(`gg-current-${ref.name}`).size(SLOT).flex().flex_none().items_center().justify_center().tooltip("Current branch")
                 .child(svg(`${ICONS}/check.svg`).size(14).flex_none().text_color(t.ansi2))
@@ -945,11 +1041,11 @@ export default class GitGraph extends View {
           // The fourth slot: Delete on a branch row (greyed out on the current branch) and on a remote row (greyed out on its
           // remote's default branch, the one <remote>/HEAD points to); empty on a tag row.
           .child(ref.kind === "branch"
-            ? this.iconButton(`gg-delete-${ref.name}`, "trash-2", current ? "Cannot delete the current branch" : "Delete branch", t, () => this.askDelete(ref), false, current, t.ansi1)
+            ? this.iconButton(`gg-delete-${ref.name}`, "trash-2", current ? "Cannot delete the current branch" : "Delete branch", t, () => this.askDelete(ref), { off: current, color: t.ansi1, state: st(DEL, item) })
             : ref.kind === "remote" && splitRemote(ref.name, info.names)
               ? (() => {
                 const def = info.refs.defaults.has(ref.name);
-                return this.iconButton(`gg-delete-remote-${ref.name}`, "trash-2", def ? `Default branch of ${splitRemote(ref.name, info.names).remote}` : "Delete remote branch", t, () => this.askDelete(ref), false, def, t.ansi1);
+                return this.iconButton(`gg-delete-remote-${ref.name}`, "trash-2", def ? `Default branch of ${splitRemote(ref.name, info.names).remote}` : "Delete remote branch", t, () => this.askDelete(ref), { off: def, color: t.ansi1, state: st(DEL, item) });
               })()
               : div().size(SLOT).flex_none()));
       }
@@ -957,17 +1053,17 @@ export default class GitGraph extends View {
       if (ask) actions = actions.child(v_flex().p(8).gap(6).rounded(6).border_1().border_color(t.accent)
         .child(div().text_size(12).child(`Local ${ask.target} is ${ask.behind} commit${ask.behind === 1 ? "" : "s"} behind ${ask.name}. Pull to update it and switch to it?`))
         .child(h_flex().gap(6)
-          .child(this.button("gg-pull-ok", "Pull and switch", t, (_e, cx) => this.pull(cx)))
+          .child(this.button("gg-pull-ok", "Pull and switch", t, (_e, cx) => this.pull(cx), idle))
           .child(this.button("gg-pull-cancel", "Cancel", t, (_e, cx) => { this.pulling = null; cx.notify(); }))));
       actions = this.naming
         ? actions.child(h_flex().gap(6).items_center()
           .child(div().id("gg-name").flex_1().min_w(0).h(26).px(8).flex().items_center().rounded(6).border_1().border_color(t.accent).cursor_text()
             .on_mouse_down("left", (_e, cx) => cx.stop_propagation()).child(Input.new(this.name).h_full().text_size(12).text_color(t.foreground)))
-          .child(this.button("gg-create", `Create ${this.naming}`, t, (_e, cx) => this.create(cx)))
+          .child(this.button("gg-create", `Create ${this.naming}`, t, (_e, cx) => this.create(cx), idle))
           .child(this.button("gg-cancel", "Cancel", t, (_e, cx) => { this.naming = null; this.name.set_value(""); cx.notify(); })))
         : actions.child(h_flex().gap(6)
-          .child(this.iconButton("gg-new-branch", "branch-plus", "New branch here", t, (_e, cx) => { this.naming = "branch"; this.name.focus(); cx.notify(); }))
-          .child(this.iconButton("gg-new-tag", "tag-plus", "New tag here", t, (_e, cx) => { this.naming = "tag"; this.name.focus(); cx.notify(); })));
+          .child(this.iconButton("gg-new-branch", "branch-plus", "New branch here", t, (_e, cx) => { this.naming = "branch"; this.name.focus(); cx.notify(); }, { state: st(["branch"]) }))
+          .child(this.iconButton("gg-new-tag", "tag-plus", "New tag here", t, (_e, cx) => { this.naming = "tag"; this.name.focus(); cx.notify(); }, { state: st(["tag"]) })));
     }
     let files = v_flex().p(6).children(d.files.map((f) => {
       const parts = f.path.split("/"), name = parts.pop();
@@ -1007,10 +1103,10 @@ export default class GitGraph extends View {
     // five icon buttons (padding 28, six gaps of 8: the spacer has one on each side), or the buttons are pushed out.
     const menuMax = Math.max(60, Math.min(260, width - 28 - 5 * SLOT - 6 * 8));
     const defaultBtn = !(this.root && this.where?.space) ? null : tiny
-      ? this.iconButton("gg-default", "star", isDefault ? "Unset default" : "Set default", t, (_e, cx) => this.toggleDefault(cx), isDefault)
+      ? this.iconButton("gg-default", "star", isDefault ? "Unset default" : "Set default", t, (_e, cx) => this.toggleDefault(cx), { on: isDefault })
       : this.button("gg-default", isDefault ? "Unset default" : "Set default", t, (_e, cx) => this.toggleDefault(cx));
     const branch = () => div().flex_none().max_w(220).truncate().px(6).py(1).rounded(4).border_1().border_color(t.border).text_size(11).text_color(t.muted).child(this.branch ?? "detached HEAD");
-    const note = !status ? null : div().flex_shrink(1).min_w(0).max_w(420).truncate().text_size(11).text_color(status.ok ? t.ansi2 : t.ansi1).child(status.text);
+    const note = !status ? null : div().flex_shrink(1).min_w(0).max_w(420).truncate().text_size(11).text_color(status.muted ? t.muted : status.ok ? t.ansi2 : t.ansi1).child(status.text);
     const count = found === null ? null : div().flex_none().text_size(11).text_color(t.dim).child(`${found} found`);
     const find = (wide) => div().id("gg-find").flex_shrink(1).h(28).px(10).flex().items_center().rounded(7).border_1().border_color(this.typing ? t.accent : t.border).cursor_text()
       .when(wide, (e) => e.w(280).min_w(120)).when(!wide, (e) => e.flex_1().min_w(60))
@@ -1018,13 +1114,16 @@ export default class GitGraph extends View {
     const terminal = (icons) => icons
       ? this.iconButton("gg-terminal", "terminal", this.opening ? "Opening…" : "Terminal", t, (_e, cx) => this.terminal(cx))
       : this.button("gg-terminal", this.opening ? "Opening…" : "Terminal", t, (_e, cx) => this.terminal(cx));
+    const fetchState = this.pressed(["fetch"]);
+    const pressFetch = (_e, cx) => this.act("fetch", ["fetch", "--all", "--prune", "--no-prune-tags"], cx, "Fetched");
     const fetch = (icons) => icons
-      ? this.iconButton("gg-fetch", "download", this.busy ? "Working…" : "Fetch", t, (_e, cx) => this.act(["fetch", "--all", "--prune", "--no-prune-tags"], cx, "Fetched"))
-      : this.button("gg-fetch", this.busy ? "Working…" : "Fetch", t, (_e, cx) => this.act(["fetch", "--all", "--prune", "--no-prune-tags"], cx, "Fetched"));
+      ? this.iconButton("gg-fetch", "download", "Fetch", t, pressFetch, { state: fetchState })
+      : this.button("gg-fetch", fetchState.spin ? this.running.verb : "Fetch", t, pressFetch, fetchState);
     const pushBtn = (icons) => this.pushButton(t, icons);
+    const refreshing = Boolean(this.refreshing?.shown);
     const refresh = (icons) => icons
-      ? this.iconButton("gg-refresh", "refresh", this.loading ? "Loading…" : "Refresh", t, (_e, cx) => this.refresh(cx))
-      : this.button("gg-refresh", this.loading ? "Loading…" : "Refresh", t, (_e, cx) => this.refresh(cx));
+      ? this.iconButton("gg-refresh", "refresh", refreshing ? "Refreshing…" : "Refresh", t, (_e, cx) => this.refresh(cx), { state: { wait: null, spin: refreshing } })
+      : this.button("gg-refresh", refreshing ? "Refreshing…" : "Refresh", t, (_e, cx) => this.refresh(cx), { wait: null, spin: refreshing });
     if (!narrow) {
       return h_flex().h(HEADER).flex_none().px(14).gap(10).items_center().border_b(1).border_color(t.border)
         .child(this.picker(t))
@@ -1110,7 +1209,9 @@ export default class GitGraph extends View {
     const lay = { stacked: narrow, infoW, infoH };
     const count = this.rows.length + (this.more ? 1 : 0);
     const isDefault = Boolean(this.root) && this.defaults()[this.where?.space] === this.root;
-    const status = this.note ?? (this.missingDefault ? { ok: false, text: `Default repo not found: ${this.missingDefault}` } : null); // the last action's result, else the lost Default repo
+    const r = this.running, elsewhere = r && this.root !== r.root, repo = r?.root.split("/").filter(Boolean).pop(), verb = r?.verb.slice(0, -1);
+    const going = !r?.shown ? null : { ok: true, muted: true, text: r.still ? `Still ${r.verb[0].toLowerCase()}${r.verb.slice(1, -1)}${elsewhere ? ` in ${repo}` : ""}… (waiting for credentials? try the Terminal)` : elsewhere ? `${verb} in ${repo}…` : r.msg };
+    const status = this.note ?? going ?? (this.missingDefault ? { ok: false, text: `Default repo not found: ${this.missingDefault}` } : null); // the last action's result, else the lost Default repo
     const found = this.query ? this.rows.filter((c) => this.matches(c)).length : null;
     return v_flex().id("git-graph").size_full().min_h(0).overflow_hidden().bg(t.background).text_color(t.foreground).text_size(13)
       .track_focus(this.handle)
