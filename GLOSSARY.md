@@ -28,6 +28,10 @@ _Avoid_: Layout, pane, block
 The other place a Git Graph can be open: the column at the right edge of the app, shared with other mods and showing one of them at a time.
 _Avoid_: Panel, right panel, drawer, layout
 
+**Header**:
+The strip at the top of a Git Graph that names the **Repo** and current branch and holds the buttons that work on the whole **Repo**; not every button in it is an **Action**.
+_Avoid_: Toolbar, top bar, action bar
+
 **Details**:
 The whole area that appears below the commit list when a commit is selected.
 _Avoid_: Details pane, details panel

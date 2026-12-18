@@ -32,6 +32,7 @@ const INFO_W = 420, SLOT = 26; // the Commit info column, and one icon button's 
 const GRIP = 5, HEADER = 42, SPLIT = 0.48; // a draggable boundary's thickness, the header's height, the details' share of the rest
 const INFO_MIN = 240, DIFF_MIN = 240; // how narrow dragging may make the Commit info column, and the diff beside it
 const BADGES_NARROW = 200, BADGES_TINY = 130; // what a narrow row's ref badges may take together, so a long branch name leaves the subject room
+const HEADER_FIND = 120, HEADER_COUNT = 62, HEADER_SLACK = 16; // for the one-row header's needed width: the find box at its least, room for "N found", and a margin for the estimate
 const NARROW = 620, TINY = 420, HEADER2 = 36, STACK_MIN = 100; // the width below which the layout is narrow, and the one below which it is tiny; the narrow header's second row; the least height of Commit info or the diff when stacked
 const ICONS = "mods/git-graph";
 const said = (r) => (r.stderr || r.stdout).trim().split("\n").slice(0, 3).join(" · "); // a failed command's first three lines
@@ -912,8 +913,8 @@ export default class GitGraph extends View {
       .child(spinning ? this.spinner(t) : svg(`${ICONS}/${icon}.svg`).size(14).flex_none().text_color(color ?? (on ? t.accent : t.muted)));
   }
 
-  // The Push / Publish button for the current branch (state from load(), see pushState in git.js). Wide it shows
-  // an icon and a word, narrow only the icon. Greyed out with the reason as tooltip when there is nothing to push to.
+  // The Push / Publish button for the current branch (state from load(), see pushState in git.js). In a wide Tab it
+  // shows an icon and a word, narrow or in the Side panel only the icon. Greyed out with the reason as tooltip when there is nothing to push to.
   pushButton(t, icons) {
     // A state read for another repo (a menu switch is still loading) counts as none.
     const p = this.push && this.push.root === this.root ? this.push : { kind: "off", reason: "", publish: false };
@@ -1095,21 +1096,46 @@ export default class GitGraph extends View {
           .child(Scrollbar.vertical("gg-diff").viewport_from_layout().absolute().inset_0())));
   }
 
-  // The bar above the column titles. Wide: one row. Narrow: two rows, the Repo menu and
-  // buttons (icons only) on the first, the find box and the other labels on the second.
-  // Tiny: the Default repo button is an icon too.
-  header(t, { narrow, tiny, width, status, found, isDefault }) {
+  // The width the one-row header needs for what it shows now, estimated (text cannot be measured): the padding, every
+  // child that does not shrink at its own width, the find box at its least, and the gaps. The message shrinks to nothing
+  // and "N found" comes and goes while typing, so one gap and the count's width are always kept for them.
+  headerNeed(tiny, isDefault) {
+    const text = (s, per) => { let n = 0; for (const ch of String(s)) n += ch.codePointAt(0) > 0x2e7f ? 2 : 1; return Math.ceil(n * per); };
+    const word = (s, spin = false) => text(s, 7) + 22 + (spin ? 20 : 0); // a button(): 10px padding each side, the border, the spinner and its gap
+    const side = this.side();
+    const menu = Math.min(260, text(this.root ? this.label(this.root) : "No repository", 7) + 32);
+    const def = !(this.root && this.where?.space) ? 0 : tiny || side ? SLOT : word(isDefault ? "Unset default" : "Set default");
+    const pill = this.root ? Math.min(220, text(this.branch ?? "detached HEAD", 6.5) + 14) : 0;
+    const p = this.push && this.push.root === this.root ? this.push : { kind: "off", publish: false };
+    const pushing = this.pressed(["push", "publish"]).spin, fetching = this.pressed(["fetch"]).spin, refreshing = Boolean(this.refreshing?.shown);
+    const buttons = side ? 4 * SLOT
+      : word(this.opening ? "Opening…" : "Terminal") + word(fetching ? this.running.verb : "Fetch", fetching)
+        + word(pushing ? this.running.verb : p.kind === "publish" || (p.kind === "off" && p.publish) ? "Publish" : "Push", true) // its icon takes the spinner's room
+        + word(refreshing ? "Refreshing…" : "Refresh", refreshing);
+    // The children and the 10px gaps between them: the menu, Set default and the branch pill when shown, the spacer, the
+    // message, the count, the find box, the four buttons and the switch button.
+    const shown = [menu, def, pill].filter((w) => w > 0);
+    const children = shown.length + 8;
+    return 28 + shown.reduce((a, b) => a + b, 0) + HEADER_COUNT + HEADER_FIND + buttons + SLOT + 10 * (children - 1) + HEADER_SLACK;
+  }
+
+  // The bar above the column titles. One row when it fits (`two` false). Two rows when narrow or when one row would not
+  // fit: the Repo menu and buttons (icons only) on the first, the find box and the other labels on the second.
+  // Tiny: the Default repo button is an icon too. In the Side panel Terminal, Fetch, Push/Publish, Refresh and Set default are icons at every width
+  // (still one row when that fits).
+  header(t, { two, tiny, width, status, found, isDefault }) {
     // Narrow first row: the Select around the repo menu does not shrink, so the menu gets what is left beside the
-    // five icon buttons (padding 28, six gaps of 8: the spacer has one on each side), or the buttons are pushed out.
+    // five icon buttons of this row (Terminal, Fetch, Push, Refresh, switch; padding 28,
+    // six gaps of 8: the spacer has one on each side), or the buttons are pushed out.
     const menuMax = Math.max(60, Math.min(260, width - 28 - 5 * SLOT - 6 * 8));
-    const defaultBtn = !(this.root && this.where?.space) ? null : tiny
+    const defaultBtn = !(this.root && this.where?.space) ? null : tiny || this.side()
       ? this.iconButton("gg-default", "star", isDefault ? "Unset default" : "Set default", t, (_e, cx) => this.toggleDefault(cx), { on: isDefault })
       : this.button("gg-default", isDefault ? "Unset default" : "Set default", t, (_e, cx) => this.toggleDefault(cx));
     const branch = () => div().flex_none().max_w(220).truncate().px(6).py(1).rounded(4).border_1().border_color(t.border).text_size(11).text_color(t.muted).child(this.branch ?? "detached HEAD");
     const note = !status ? null : div().flex_shrink(1).min_w(0).max_w(420).truncate().text_size(11).text_color(status.muted ? t.muted : status.ok ? t.ansi2 : t.ansi1).child(status.text);
     const count = found === null ? null : div().flex_none().text_size(11).text_color(t.dim).child(`${found} found`);
     const find = (wide) => div().id("gg-find").flex_shrink(1).h(28).px(10).flex().items_center().rounded(7).border_1().border_color(this.typing ? t.accent : t.border).cursor_text()
-      .when(wide, (e) => e.w(280).min_w(120)).when(!wide, (e) => e.flex_1().min_w(60))
+      .when(wide, (e) => e.w(280).min_w(HEADER_FIND)).when(!wide, (e) => e.flex_1().min_w(60))
       .on_mouse_down("left", (_e, cx) => cx.stop_propagation()).child(Input.new(this.input).h_full().text_size(12).text_color(t.foreground));
     const terminal = (icons) => icons
       ? this.iconButton("gg-terminal", "terminal", this.opening ? "Opening…" : "Terminal", t, (_e, cx) => this.terminal(cx))
@@ -1124,7 +1150,7 @@ export default class GitGraph extends View {
     const refresh = (icons) => icons
       ? this.iconButton("gg-refresh", "refresh", refreshing ? "Refreshing…" : "Refresh", t, (_e, cx) => this.refresh(cx), { state: { wait: null, spin: refreshing } })
       : this.button("gg-refresh", refreshing ? "Refreshing…" : "Refresh", t, (_e, cx) => this.refresh(cx), { wait: null, spin: refreshing });
-    if (!narrow) {
+    if (!two) {
       return h_flex().h(HEADER).flex_none().px(14).gap(10).items_center().border_b(1).border_color(t.border)
         .child(this.picker(t))
         .when(Boolean(defaultBtn), (e) => e.child(defaultBtn))
@@ -1132,7 +1158,7 @@ export default class GitGraph extends View {
         .child(div().flex_1())
         .when(Boolean(note), (e) => e.child(note))
         .when(Boolean(count), (e) => e.child(count))
-        .child(find(true)).child(terminal(false)).child(fetch(false)).child(pushBtn(false)).child(refresh(false)).child(this.switcher(t));
+        .child(find(true)).child(terminal(this.side())).child(fetch(this.side())).child(pushBtn(this.side())).child(refresh(this.side())).child(this.switcher(t));
     }
     return v_flex().w_full().flex_none().border_b(1).border_color(t.border)
       .child(h_flex().h(HEADER).w_full().flex_none().px(14).gap(8).items_center().overflow_hidden()
@@ -1195,7 +1221,10 @@ export default class GitGraph extends View {
     const width = (this.size?.width ?? (this.side() ? 0 : 900)) / zoom, height = (this.size?.height ?? 600) / zoom, narrow = width < NARROW, tiny = width < TINY;
     // The two boundaries start where they always were and stay where they are dragged to: the
     // Details keep their share of the height, the Commit info column its width.
-    const headerH = narrow ? HEADER + HEADER2 : HEADER;
+    const isDefault = Boolean(this.root) && this.defaults()[this.where?.space] === this.root;
+    // Two header rows when narrow, and also when the one row would not fit what it shows, or its buttons are pushed out.
+    const two = narrow || width < this.headerNeed(tiny, isDefault);
+    const headerH = two ? HEADER + HEADER2 : HEADER;
     const body = height - headerH - COLS;
     // The graph column is as wide as the history's widest row, up to GRAPH_LANES lanes; only rows
     // with more lanes on screen push their text further right than the titles.
@@ -1208,7 +1237,6 @@ export default class GitGraph extends View {
     const infoH = this.infoH === undefined ? Math.round(innerH * 0.45) : Math.max(STACK_MIN, Math.min(this.infoH, innerH - GRIP - STACK_MIN));
     const lay = { stacked: narrow, infoW, infoH };
     const count = this.rows.length + (this.more ? 1 : 0);
-    const isDefault = Boolean(this.root) && this.defaults()[this.where?.space] === this.root;
     const r = this.running, elsewhere = r && this.root !== r.root, repo = r?.root.split("/").filter(Boolean).pop(), verb = r?.verb.slice(0, -1);
     const going = !r?.shown ? null : { ok: true, muted: true, text: r.still ? `Still ${r.verb[0].toLowerCase()}${r.verb.slice(1, -1)}${elsewhere ? ` in ${repo}` : ""}… (waiting for credentials? try the Terminal)` : elsewhere ? `${verb} in ${repo}…` : r.msg };
     const status = this.note ?? going ?? (this.missingDefault ? { ok: false, text: `Default repo not found: ${this.missingDefault}` } : null); // the last action's result, else the lost Default repo
@@ -1235,7 +1263,7 @@ export default class GitGraph extends View {
         else if (e.key === "/") { this.input.focus(); cx.stop_propagation(); }
         else if (e.key === "r") { this.refresh(cx); cx.stop_propagation(); }
       })
-      .child(this.header(t, { narrow, tiny, width, status, found, isDefault }))
+      .child(this.header(t, { two, tiny, width, status, found, isDefault }))
       .child(this.columns(t, narrow, tiny, graphLanes))
       .child(v_flex().h(listHeight).w_full().flex_none().relative()
         .when(count > 0, (e) => e
